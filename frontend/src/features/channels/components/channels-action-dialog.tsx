@@ -3615,7 +3615,7 @@ export function ChannelsActionDialog({
                         />
                       )}
 
-                      {isDevinType && <DevinChannelSettings form={form} />}
+                      {isDevinType && <DevinChannelSettings form={form} channelId={isEdit ? currentRow?.id : undefined} />}
 
                       <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8'>
                         <FormLabel className='pt-2 font-medium md:col-span-2 md:text-right'>

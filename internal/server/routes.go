@@ -48,6 +48,7 @@ type Handlers struct {
 	ClaudeCode         *api.ClaudeCodeHandlers
 	Antigravity        *api.AntigravityHandlers
 	Copilot            *api.CopilotHandlers
+	Devin              *api.DevinHandlers
 	RequestContent     *api.RequestContentHandlers
 	OIDC               *api.OIDCHandlers
 	RequestPreview     *api.RequestPreviewHandlers
@@ -153,6 +154,18 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 
 		adminGroup.POST("/copilot/oauth/start", handlers.Copilot.StartOAuth)
 		adminGroup.POST("/copilot/oauth/poll", handlers.Copilot.PollOAuth)
+
+		adminGroup.POST("/devin/oauth/start", handlers.Devin.StartOAuth)
+		adminGroup.POST("/devin/oauth/exchange", handlers.Devin.Exchange)
+		adminGroup.GET("/devin/channels/:id/status", handlers.Devin.GetChannelStatus)
+		adminGroup.POST("/devin/channels/:id/pause", handlers.Devin.PauseChannel)
+		adminGroup.POST("/devin/channels/:id/resume", handlers.Devin.ResumeChannel)
+		adminGroup.POST("/devin/channels/:id/chatgpt/verify/start", handlers.Devin.ChatGPTVerifyStart)
+		adminGroup.POST("/devin/channels/:id/chatgpt/verify/finish", handlers.Devin.ChatGPTVerifyFinish)
+		adminGroup.POST("/devin/channels/:id/chatgpt/link/start", handlers.Devin.ChatGPTLinkStart)
+		adminGroup.POST("/devin/channels/:id/chatgpt/link/finish", handlers.Devin.ChatGPTLinkFinish)
+		adminGroup.GET("/devin/channels/:id/chatgpt/sharing", handlers.Devin.GetChatGPTSharing)
+		adminGroup.POST("/devin/channels/:id/chatgpt/sharing", handlers.Devin.SetChatGPTSharing)
 
 		// OIDC Manual Linking
 		adminGroup.GET("/oidc/link/:provider", handlers.OIDC.GetLinkAuthorizeURL)
