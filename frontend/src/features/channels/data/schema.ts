@@ -31,6 +31,7 @@ export const apiFormatSchema = z.enum([
   'typesafe/systemone',
   'ollama/chat',
   'commandcode/generate',
+  'devin/chat',
   'qwen/realtime-ws',
 ]);
 
@@ -160,6 +161,7 @@ export const channelTypeSchema = z.enum([
   'commandcode',
   'commandcode_anthropic',
   'commandcodes',
+  'devin',
 ]);
 export type ChannelType = z.infer<typeof channelTypeSchema>;
 
@@ -394,8 +396,18 @@ export const channelRealtimeSchema = z.union([z.object({
 }), z.object({ enabled: z.literal(false), protocol: z.literal(''), baseURL: z.literal(''), path: z.literal(''), handshakeTimeoutMs: z.null().optional(), clientEventsPerSecond: z.number().int().min(256).max(4096).optional().nullable() })]);
 export type ChannelRealtime = z.infer<typeof channelRealtimeSchema>;
 
+export const channelDevinSettingsSchema = z.object({
+  fallbackMode: z.enum(['strict', 'lenient']).optional().nullable(),
+  fallbackCooldownMinutes: z.number().int().min(1).max(1440).optional().nullable(),
+  clientVersion: z.string().optional().nullable(),
+  pausedUntil: z.string().optional().nullable(),
+  pauseReason: z.string().optional().nullable(),
+});
+export type ChannelDevinSettings = z.infer<typeof channelDevinSettingsSchema>;
+
 export const channelSettingsSchema = z.object({
   realtime: channelRealtimeSchema.optional().nullable(),
+  devin: channelDevinSettingsSchema.optional().nullable(),
   extraModelPrefix: z.string().optional(),
   modelMappings: z.array(modelMappingSchema).optional().nullable(),
   autoTrimedModelPrefixes: z.array(z.string()).optional().nullable(),

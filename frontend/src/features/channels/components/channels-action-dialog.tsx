@@ -57,6 +57,7 @@ import {
   type ModelCatalogFallbackReason,
 } from '../data/channels';
 import { claudecodeOAuthExchange, claudecodeOAuthStart } from '../data/claudecode';
+import { DevinChannelSettings } from './devin-channel-settings';
 import {
   VERTEX_DEFAULT_REGION,
   getVertexServiceAccountIdentity,
@@ -1221,6 +1222,7 @@ export function ChannelsActionDialog({
   const isZenmuxType = ['zenmux', 'zenmux_responses', 'zenmux_anthropic', 'zenmux_gemini', 'zenmux_video'].includes(activeChannelType);
   const isCommandCodeType = activeChannelType === 'commandcode' || activeChannelType === 'commandcode_anthropic';
   const isOllamaType = activeChannelType === 'ollama' || activeChannelType === 'ollama_anthropic';
+  const isDevinType = activeChannelType === 'devin';
 
   // OAuth providers cannot have their provider/API format changed during edit.
   // Derived from currentRow credentials so it stays stable across re-renders
@@ -1810,10 +1812,12 @@ export function ChannelsActionDialog({
       const commandCodeAuthCookie = isCommandCodeSubmit ? values.settings?.providerQuota?.commandCode?.authCookie?.trim() : undefined;
       const isOllamaSubmit = valuesForSubmit.type === 'ollama' || valuesForSubmit.type === 'ollama_anthropic';
       const ollamaAuthCookie = isOllamaSubmit ? values.settings?.providerQuota?.ollama?.authCookie?.trim() : undefined;
+      const isDevinSubmit = valuesForSubmit.type === 'devin';
       const settingsForSubmit = values.settings
         ? {
             ...values.settings,
             ...((isCommandCodeSubmit && commandCodeAuthCookie) || (isOllamaSubmit && ollamaAuthCookie) ? {} : { providerQuota: null }),
+            ...(isDevinSubmit || !values.settings.devin ? {} : { devin: null }),
           }
         : undefined;
 
@@ -3610,6 +3614,8 @@ export function ChannelsActionDialog({
                           )}
                         />
                       )}
+
+                      {isDevinType && <DevinChannelSettings form={form} />}
 
                       <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8'>
                         <FormLabel className='pt-2 font-medium md:col-span-2 md:text-right'>

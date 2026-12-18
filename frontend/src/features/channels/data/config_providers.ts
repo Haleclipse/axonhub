@@ -47,6 +47,7 @@ import {
 } from '@lobehub/icons';
 import { AtlasCloudIcon } from '../components/atlas-cloud-icon';
 import { CommandCodeIcon } from '../components/commandcode-icon';
+import { DevinIcon } from '../components/devin-icon';
 import { EvolinkIcon } from '../components/evolink-icon';
 import { FennoIcon } from '../components/fenno-icon';
 import { TypeSafeIcon } from '../components/typesafe-icon';
@@ -353,6 +354,12 @@ export const PROVIDER_CONFIGS: Record<string, ProviderConfig> = {
     icon: CommandCodeIcon,
     color: 'bg-cyan-100 text-cyan-800 border-cyan-200',
     channelTypes: ['commandcodes'],
+  },
+  devin: {
+    provider: 'devin',
+    icon: DevinIcon,
+    color: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    channelTypes: ['devin'],
   },
 };
 

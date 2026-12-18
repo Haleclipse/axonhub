@@ -64,6 +64,7 @@ const requestFormatConditionOptions = [
   'ollama/chat',
   'seedance/video',
   'commandcode/generate',
+  'devin/chat',
 ] as const;
 
 const contentFeatureConditionFields = [

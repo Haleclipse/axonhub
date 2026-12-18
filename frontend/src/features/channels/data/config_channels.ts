@@ -47,6 +47,7 @@ import {
 } from '@lobehub/icons';
 import { AtlasCloudIcon } from '../components/atlas-cloud-icon';
 import { CommandCodeIcon } from '../components/commandcode-icon';
+import { DevinIcon } from '../components/devin-icon';
 import { EvolinkIcon } from '../components/evolink-icon';
 import { FennoIcon } from '../components/fenno-icon';
 import { TypeSafeIcon } from '../components/typesafe-icon';
@@ -962,6 +963,27 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     color: 'bg-cyan-100 text-cyan-800 border-cyan-200',
     icon: CommandCodeIcon,
   },
+  devin: {
+    channelType: 'devin',
+    baseURL: 'https://server.codeium.com',
+    defaultModels: [
+      'gpt-6.3-astra',
+      'gpt-6.2-astra',
+      'gpt-6-astra',
+      'gpt-6.2-sol',
+      'gpt-6.1-sol',
+      'gpt-6-sol',
+      'gpt-6.1-terra',
+      'gpt-6-luna',
+      'gpt-5.6-sol',
+      'gpt-5.6-terra',
+      'gpt-5.6-luna',
+      'swe-2.1',
+    ],
+    apiFormat: 'devin/chat' as ApiFormat,
+    color: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    icon: DevinIcon,
+  },
 };
 
 /**
@@ -1028,7 +1050,8 @@ export type Provider =
   | 'groq'
   | 'zenmux'
   | 'commandcode'
-  | 'commandcodes';
+  | 'commandcodes'
+  | 'devin';
 
 /**
  * Map channel type to provider
@@ -1112,6 +1135,7 @@ export const CHANNEL_TYPE_TO_PROVIDER: Record<ChannelType, Provider> = {
   commandcode: 'commandcode',
   commandcode_anthropic: 'commandcode',
   commandcodes: 'commandcodes',
+  devin: 'devin',
 };
 
 /**
