@@ -979,6 +979,171 @@ test.describe('Admin Channels Management', () => {
     }
   })
 
+  test.describe('Model price exchange rate', () => {
+    const modelId = 'pw-exchange-rate-model'
+    const createdChannelIds: string[] = []
+
+    test.beforeEach(async ({ page }) => {
+      for (const testId of ['onboarding-skip-tour', 'auto-disable-onboarding-skip-tour']) {
+        const skipTour = page.getByTestId(testId)
+        await page.addLocatorHandler(skipTour, () => skipTour.click())
+      }
+      // These tests expect CNY conversion; a fresh E2E database uses USD.
+      await page.route('**/admin/graphql', async route => {
+        if (!isGraphQLOperation(route.request(), 'SystemGeneralSettings')) return route.fallback()
+        await route.fulfill({ json: { data: { systemGeneralSettings: { currencyCode: 'CNY', timezone: 'UTC' } } } })
+      })
+    })
+    test.afterEach(async ({ page }) => {
+      const ids = createdChannelIds.splice(0)
+      if (ids.length) {
+        await adminGraphQL(page, 'mutation ($ids: [ID!]!) { bulkArchiveChannels(ids: $ids) }', { ids })
+      }
+    })
+
+    async function createPriceChannel(page: Page) {
+      const channel = await seedChannel(page, {
+        type: 'openai',
+        name: `pw-rate-${uniqueSuffix()}`,
+        baseURL: 'https://example.com/v1',
+        credentials: { apiKey: 'test' },
+        supportedModels: [modelId],
+        defaultTestModel: modelId,
+      })
+      createdChannelIds.push(channel.id)
+      return channel.name
+    }
+
+    async function openModelPriceDialog(page: Page, row: Locator) {
+      await openRowAction(page, row, /模型价格|Model Price/i)
+      const dialog = page.getByTestId('channel-price-dialog')
+      await expect(dialog).toBeVisible()
+      return dialog
+    }
+
+    test('shares the explicit default across channels and uses a temporary rate for filling', async ({ page }) => {
+      const channelA = await createPriceChannel(page)
+      const channelB = await createPriceChannel(page)
+      const dialog = await openModelPriceDialog(page, await showChannel(page, channelA))
+      const rate = dialog.getByTestId('price-exchange-rate')
+      await expect(rate).toHaveValue('7.14')
+      await rate.fill('7.2')
+      await dialog.getByTestId('price-set-default-exchange-rate').click()
+      await page.keyboard.press('Escape')
+      await expect(dialog).toBeHidden()
+
+      // Hold the remote catalog across the page navigation and the first edit in channel B.
+      let releaseCatalog!: () => void
+      const catalog = new Promise<void>(resolve => {
+        releaseCatalog = resolve
+      })
+      await page.route('**/admin/graphql', async route => {
+        if (!isGraphQLOperation(route.request(), 'ProvidersCatalog')) return route.fallback()
+        await catalog
+        const providers = { openai: { name: 'Test catalog', models: [{ id: modelId, cost: { input: 2, output: 3 } }] } }
+        await route.fulfill({ json: { data: { providersCatalog: { data: { providers }, source: 'test', filtered: false } } } })
+      })
+
+      const rowB = await showChannel(page, channelB)
+      await openModelPriceDialog(page, rowB)
+      await expect(rate).toHaveValue('7.2')
+      await rate.fill('7.0')
+      releaseCatalog()
+      await expect(dialog.getByTestId('price-provider').getByRole('combobox')).toHaveValue('Test catalog')
+      await expect(rate).toHaveJSProperty('valueAsNumber', 7)
+      const fill = dialog.getByRole('button', { name: /Match & Fill|一键匹配并填充/i })
+      const promptPrice = dialog.getByTestId('price-per-unit-prompt_tokens')
+      await fill.click()
+      await expect(promptPrice).toHaveValue('14.0000')
+      await dialog.getByRole('button', { name: /^(Save|保存)$/i }).click()
+      await expect(dialog).toBeHidden()
+      await openModelPriceDialog(page, rowB)
+      await expect(rate).toHaveValue('7.2')
+      await expect(promptPrice).toHaveValue(/^14(?:\.0+)?$/)
+      await rate.fill('0')
+      await expect(dialog.getByTestId('price-set-default-exchange-rate')).toBeDisabled()
+      await fill.click()
+      await expect(promptPrice).toHaveValue('0.0000')
+    })
+
+    test('does not switch a card to a catalog model while the exchange rate is unknown', async ({ page }) => {
+      const channel = await createPriceChannel(page)
+      await page.route('**/admin/graphql', async route => {
+        // Left pending: the system currency stays unknown, as it does without read_settings.
+        if (isGraphQLOperation(route.request(), 'SystemGeneralSettings')) return
+        if (!isGraphQLOperation(route.request(), 'ProvidersCatalog')) return route.fallback()
+        const providers = { openai: { name: 'Test catalog', models: [{ id: modelId, cost: { input: 2, output: 3 } }] } }
+        await route.fulfill({ json: { data: { providersCatalog: { data: { providers }, source: 'test', filtered: false } } } })
+      })
+
+      const dialog = await openModelPriceDialog(page, await showChannel(page, channel))
+      await expect(dialog.getByTestId('price-provider').getByRole('combobox')).toHaveValue('Test catalog')
+      const rate = dialog.getByTestId('price-exchange-rate')
+      await expect(rate).toHaveValue('')
+
+      await dialog.getByTestId('price-add-button').click()
+      const modelSelect = dialog.getByTestId('price-list').getByRole('combobox').first()
+      await modelSelect.click()
+      await page.getByRole('option', { name: modelId }).click()
+      await expect(page.getByText(/Enter an exchange rate first|请先填写汇率/)).toBeVisible()
+      await expect(modelSelect).not.toContainText(modelId)
+
+      await rate.fill('7')
+      await modelSelect.click()
+      await page.getByRole('option', { name: modelId }).click()
+      await expect(modelSelect).toContainText(modelId)
+      await expect(dialog.getByTestId('price-per-unit-prompt_tokens')).toHaveValue('14.0000')
+    })
+
+    test('falls back when the default is invalid or browser storage is unavailable', async ({ page }) => {
+      const row = await showChannel(page, await createPriceChannel(page))
+      const dialog = page.getByTestId('channel-price-dialog')
+      const rate = dialog.getByTestId('price-exchange-rate')
+      const saveDefault = dialog.getByTestId('price-set-default-exchange-rate')
+      const key = 'channels-model-price-default-exchange-rate'
+
+      for (const stored of ['invalid', '0', '-1', '"7.2"', '1e999']) {
+        await page.evaluate(([key, value]) => localStorage.setItem(key, value), [key, stored])
+        await openModelPriceDialog(page, row)
+        await expect(rate).toHaveValue('7.14')
+        await page.keyboard.press('Escape')
+        await expect(dialog).toBeHidden()
+      }
+
+      await page.evaluate(key => {
+        localStorage.setItem(key, '7.2')
+        const { setItem } = Storage.prototype
+        Storage.prototype.setItem = function (name, value) {
+          if (name === key) throw new Error('Storage unavailable')
+          setItem.call(this, name, value)
+        }
+      }, key)
+      await openModelPriceDialog(page, row)
+      await expect(rate).toHaveValue('7.2')
+      await rate.fill('7.0')
+      await saveDefault.click()
+      await expect(page.getByText(/save the default exchange rate in this browser|无法在此浏览器中保存默认汇率/)).toBeVisible()
+      await expect(rate).toHaveJSProperty('valueAsNumber', 7)
+
+      await page.keyboard.press('Escape')
+      await expect(dialog).toBeHidden()
+      await openModelPriceDialog(page, row)
+      await expect(rate).toHaveValue('7.2')
+      await page.keyboard.press('Escape')
+      await expect(dialog).toBeHidden()
+
+      await page.evaluate(key => {
+        const { getItem } = Storage.prototype
+        Storage.prototype.getItem = function (name) {
+          if (name === key) throw new Error('Storage unavailable')
+          return getItem.call(this, name)
+        }
+      }, key)
+      await openModelPriceDialog(page, row)
+      await expect(rate).toHaveValue('7.14')
+    })
+  })
+
   test.describe('Codex Responses endpoints', () => {
     test('Codex WebSocket checkbox persists dual endpoints', async ({ page }) => {
       const suffix = uniqueSuffix()
@@ -1565,4 +1730,52 @@ async function addCodexModel(page: Page, dialog: Locator) {
   await dialog.getByTestId('add-selected-models-button').click()
   await dialog.getByTestId('default-test-model-select').click()
   await page.getByRole('option', { name: CODEX_MODEL, exact: true }).click()
+}
+
+for (const storage of ['legacy', 'structured'] as const) {
+  test(`Claude Code catalog preserves refreshed ${storage} credentials on model-only save`, async ({ page }) => {
+    const skipTour = page.getByRole('button', { name: 'Skip Tour' })
+    await page.addLocatorHandler(skipTour, () => skipTour.click())
+    await gotoAndEnsureAuth(page, '/channels')
+    const name = `pw-claude-catalog-${uniqueSuffix()}`
+    const old = { access_token: 'fixture-old' }
+    const saved = await seedChannel(page, {
+      name,
+      type: 'claudecode',
+      baseURL: 'https://api.anthropic.com',
+      credentials: storage === 'legacy' ? { apiKey: JSON.stringify(old) } : { oauth: { accessToken: old.access_token } },
+      supportedModels: ['fixture-old-model'],
+      defaultTestModel: 'fixture-old-model',
+    })
+    const row = await showChannel(page, name)
+    const dialog = await openEditDialog(page, row)
+    await page.route('**/admin/graphql', async (route) => {
+      if (!isGraphQLOperation(route.request(), 'FetchModels')) return route.continue()
+      const { input } = route.request().postDataJSON().variables
+      expect(input.channelID).toBe(saved.id)
+      expect(input.apiKey).toBeUndefined()
+      await route.fulfill({ json: { data: { fetchModels: {
+        models: [{ id: 'fixture-new', pricing: null }],
+        fallback: false, error: null, fallbackReason: null, codexCatalogVersion: null, codexCatalogSkippedReason: null,
+      } } } })
+    })
+    await dialog.getByTestId('fetch-channel-models').click()
+    await expect(dialog.getByTestId('claude-catalog-source')).toHaveText('Upstream models (1)')
+
+    // Simulate token rotation while the edit form still displays the original credential.
+    const fresh = { accessToken: 'fixture-rotated' }
+    await adminGraphQL(page, 'mutation ($id: ID!, $input: UpdateChannelInput!) { updateChannel(id: $id, input: $input) { id } }',
+      { id: saved.id, input: { credentials: { oauth: fresh } } })
+    await dialog.getByTestId('catalog-model-row').getByRole('checkbox').click()
+    await dialog.getByRole('button', { name: 'Add Selected (1)', exact: true }).click()
+    await dialog.getByTestId('channel-submit-button').click()
+    await expect(dialog).toBeHidden()
+    const result = await adminGraphQL<{ node: { supportedModels: string[]; credentials: { oauth: { accessToken: string } } } }>(
+      page,
+      'query ($id: ID!) { node(id: $id) { ... on Channel { supportedModels credentials { oauth { accessToken } } } } }',
+      { id: saved.id }
+    )
+    expect(result.node.supportedModels).toEqual(['fixture-old-model', 'fixture-new'])
+    expect(result.node.credentials.oauth).toEqual(fresh)
+  })
 }

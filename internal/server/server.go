@@ -25,6 +25,7 @@ import (
 	"github.com/looplj/axonhub/internal/server/middleware"
 	"github.com/looplj/axonhub/internal/server/orchestrator"
 	"github.com/looplj/axonhub/internal/server/plugin"
+	"github.com/looplj/axonhub/internal/server/realtime"
 	"github.com/looplj/axonhub/internal/server/safeguards"
 	"github.com/looplj/axonhub/internal/server/scheduler"
 	"github.com/looplj/axonhub/internal/server/video_storage"
@@ -84,9 +85,9 @@ func (srv *Server) Run() error {
 	addr := listenAddr(srv.Config.Host, srv.Config.Port)
 	srv.server = &http.Server{
 		Addr:         addr,
-		Handler:      srv.Engine,
+		Handler:      mountBasePath(srv.Config.BasePath, srv.Engine),
 		ReadTimeout:  srv.Config.ReadTimeout,
-		WriteTimeout: max(srv.Config.RequestTimeout, srv.Config.LLMRequestTimeout),
+		WriteTimeout: srv.Config.writeTimeout(),
 	}
 	srv.addr = addr
 
@@ -142,6 +143,7 @@ func Run(opts ...fx.Option) {
 			api.Module,
 			fx.Provide(fx.Annotate(func(cfg Config) string { return cfg.PublicURL }, fx.ResultTags(`name:"public_url"`))),
 			fx.Provide(func(cfg Config) safeguards.Config { return cfg.Safeguards }),
+			fx.Provide(func(cfg Config) realtime.Config { return cfg.Realtime }),
 			fx.Provide(func(cfg Config) api.SSEKeepAliveConfig {
 				return api.SSEKeepAliveConfig{
 					Enabled:  cfg.SSEKeepAlive.Enabled,

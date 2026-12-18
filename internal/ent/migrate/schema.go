@@ -99,7 +99,7 @@ var (
 		{Name: "created_at", Type: field.TypeTime, Default: schema.Expr("CURRENT_TIMESTAMP")},
 		{Name: "updated_at", Type: field.TypeTime, Default: schema.Expr("CURRENT_TIMESTAMP")},
 		{Name: "deleted_at", Type: field.TypeInt, Default: 0},
-		{Name: "type", Type: field.TypeEnum, Enums: []string{"openai", "openai_responses", "atlascloud", "cline", "codex", "vercel", "anthropic", "anthropic_aws", "anthropic_gcp", "gemini_openai", "gemini", "gemini_vertex", "deepseek", "deepseek_anthropic", "deepinfra", "qiniu", "fireworks", "doubao", "doubao_anthropic", "moonshot", "moonshot_anthropic", "zhipu", "zai", "zhipu_anthropic", "zai_anthropic", "anthropic_fake", "openai_fake", "openrouter", "xiaomi", "xiaomi_anthropic", "xai", "xai_responses", "xai_subscription", "ppio", "siliconflow", "volcengine", "volcengine_anthropic", "longcat", "longcat_anthropic", "minimax", "minimax_anthropic", "aihubmix", "aihubmix_anthropic", "burncloud", "modelscope", "bailian", "bailian_responses", "bailian_anthropic", "moonshot_coding", "jina", "github", "github_copilot", "claudecode", "cerebras", "antigravity", "nanogpt", "nanogpt_responses", "opencode_go", "opencode_go_anthropic", "ollama", "ollama_anthropic", "evolink", "evolink_anthropic", "groq", "qiniu_anthropic", "fenno", "zenmux", "zenmux_responses", "zenmux_anthropic", "zenmux_gemini", "zenmux_video", "commandcode", "commandcode_anthropic", "commandcodes", "typesafe", "cloudflare"}},
+		{Name: "type", Type: field.TypeEnum, Enums: []string{"openai", "openai_responses", "atlascloud", "cline", "mistral_studio", "mistral_vibe", "codex", "vercel", "anthropic", "anthropic_aws", "anthropic_gcp", "gemini_openai", "gemini", "gemini_vertex", "deepseek", "deepseek_anthropic", "deepinfra", "qiniu", "fireworks", "doubao", "doubao_anthropic", "moonshot", "moonshot_anthropic", "zhipu", "zai", "zhipu_anthropic", "zai_anthropic", "anthropic_fake", "openai_fake", "openrouter", "xiaomi", "xiaomi_anthropic", "xai", "xai_responses", "xai_subscription", "ppio", "siliconflow", "volcengine", "volcengine_anthropic", "longcat", "longcat_anthropic", "minimax", "minimax_anthropic", "aihubmix", "aihubmix_anthropic", "burncloud", "modelscope", "bailian", "bailian_responses", "bailian_anthropic", "moonshot_coding", "jina", "github", "github_copilot", "claudecode", "cerebras", "antigravity", "nanogpt", "nanogpt_responses", "opencode_go", "opencode_go_anthropic", "ollama", "ollama_anthropic", "evolink", "evolink_anthropic", "groq", "qiniu_anthropic", "fenno", "zenmux", "zenmux_responses", "zenmux_anthropic", "zenmux_gemini", "zenmux_video", "commandcode", "commandcode_anthropic", "commandcodes", "typesafe", "cloudflare"}},
 		{Name: "base_url", Type: field.TypeString, Nullable: true},
 		{Name: "name", Type: field.TypeString},
 		{Name: "status", Type: field.TypeEnum, Enums: []string{"enabled", "disabled", "archived"}, Default: "disabled"},
@@ -430,6 +430,58 @@ var (
 			},
 		},
 	}
+	// PluginSchedulesColumns holds the columns for the "plugin_schedules" table.
+	PluginSchedulesColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "installation_id", Type: field.TypeInt},
+		{Name: "key", Type: field.TypeString, Size: 32},
+		{Name: "override_cron", Type: field.TypeString, Size: 128, Default: ""},
+		{Name: "override_timezone", Type: field.TypeString, Size: 64, Default: ""},
+		{Name: "paused", Type: field.TypeBool, Default: false},
+		{Name: "last_slot", Type: field.TypeInt64, Default: 0},
+		{Name: "active_run_id", Type: field.TypeInt, Default: 0},
+		{Name: "lease_until", Type: field.TypeInt64, Default: 0},
+	}
+	// PluginSchedulesTable holds the schema information for the "plugin_schedules" table.
+	PluginSchedulesTable = &schema.Table{
+		Name:       "plugin_schedules",
+		Columns:    PluginSchedulesColumns,
+		PrimaryKey: []*schema.Column{PluginSchedulesColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "plugin_schedules_by_installation_key",
+				Unique:  true,
+				Columns: []*schema.Column{PluginSchedulesColumns[1], PluginSchedulesColumns[2]},
+			},
+		},
+	}
+	// PluginScheduleRunsColumns holds the columns for the "plugin_schedule_runs" table.
+	PluginScheduleRunsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "schedule_id", Type: field.TypeInt},
+		{Name: "scheduled_at", Type: field.TypeTime, Nullable: true},
+		{Name: "started_at", Type: field.TypeTime},
+		{Name: "finished_at", Type: field.TypeTime, Nullable: true},
+		{Name: "status", Type: field.TypeString, Size: 16},
+	}
+	// PluginScheduleRunsTable holds the schema information for the "plugin_schedule_runs" table.
+	PluginScheduleRunsTable = &schema.Table{
+		Name:       "plugin_schedule_runs",
+		Columns:    PluginScheduleRunsColumns,
+		PrimaryKey: []*schema.Column{PluginScheduleRunsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "plugin_schedule_runs_by_schedule_slot",
+				Unique:  true,
+				Columns: []*schema.Column{PluginScheduleRunsColumns[1], PluginScheduleRunsColumns[2]},
+			},
+			{
+				Name:    "plugin_schedule_runs_by_schedule_id",
+				Unique:  false,
+				Columns: []*schema.Column{PluginScheduleRunsColumns[1], PluginScheduleRunsColumns[0]},
+			},
+		},
+	}
 	// PluginStoragesColumns holds the columns for the "plugin_storages" table.
 	PluginStoragesColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeInt, Increment: true},
@@ -453,6 +505,50 @@ var (
 				Columns: []*schema.Column{PluginStoragesColumns[3], PluginStoragesColumns[4], PluginStoragesColumns[5]},
 			},
 		},
+	}
+	// PluginTableOperationsColumns holds the columns for the "plugin_table_operations" table.
+	PluginTableOperationsColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "storage_id", Type: field.TypeInt},
+		{Name: "kind", Type: field.TypeString, Size: 16},
+		{Name: "tables", Type: field.TypeJSON},
+		{Name: "names", Type: field.TypeJSON},
+		{Name: "package_sha", Type: field.TypeString, Size: 64, Default: ""},
+		{Name: "last_error", Type: field.TypeString, Size: 512, Default: ""},
+		{Name: "retry_at", Type: field.TypeInt64, Default: 0},
+	}
+	// PluginTableOperationsTable holds the schema information for the "plugin_table_operations" table.
+	PluginTableOperationsTable = &schema.Table{
+		Name:       "plugin_table_operations",
+		Columns:    PluginTableOperationsColumns,
+		PrimaryKey: []*schema.Column{PluginTableOperationsColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "plugin_table_operations_by_storage_kind",
+				Unique:  true,
+				Columns: []*schema.Column{PluginTableOperationsColumns[1], PluginTableOperationsColumns[2]},
+			},
+			{
+				Name:    "plugin_table_operations_by_kind_retry",
+				Unique:  false,
+				Columns: []*schema.Column{PluginTableOperationsColumns[2], PluginTableOperationsColumns[7], PluginTableOperationsColumns[0]},
+			},
+		},
+	}
+	// PluginTableStoragesColumns holds the columns for the "plugin_table_storages" table.
+	PluginTableStoragesColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt, Increment: true},
+		{Name: "plugin_id", Type: field.TypeString, Size: 64},
+		{Name: "active_plugin_id", Type: field.TypeString, Unique: true, Nullable: true, Size: 64},
+		{Name: "tables", Type: field.TypeJSON},
+		{Name: "names", Type: field.TypeJSON},
+		{Name: "revision", Type: field.TypeInt, Default: 0},
+	}
+	// PluginTableStoragesTable holds the schema information for the "plugin_table_storages" table.
+	PluginTableStoragesTable = &schema.Table{
+		Name:       "plugin_table_storages",
+		Columns:    PluginTableStoragesColumns,
+		PrimaryKey: []*schema.Column{PluginTableStoragesColumns[0]},
 	}
 	// ProjectsColumns holds the columns for the "projects" table.
 	ProjectsColumns = []*schema.Column{
@@ -550,7 +646,7 @@ var (
 		{Name: "created_at", Type: field.TypeTime, Default: schema.Expr("CURRENT_TIMESTAMP")},
 		{Name: "updated_at", Type: field.TypeTime, Default: schema.Expr("CURRENT_TIMESTAMP")},
 		{Name: "deleted_at", Type: field.TypeInt, Default: 0},
-		{Name: "provider_type", Type: field.TypeEnum, Enums: []string{"claudecode", "codex", "antigravity", "xai_subscription", "github_copilot", "nanogpt", "cline", "synthetic", "neuralwatt", "apertis", "opencode_go", "kimi_code", "minimax", "zhipu", "zai", "charm_hyper", "zenmux", "commandcode", "deepseek", "ollama"}},
+		{Name: "provider_type", Type: field.TypeEnum, Enums: []string{"claudecode", "codex", "antigravity", "xai_subscription", "github_copilot", "nanogpt", "cline", "synthetic", "neuralwatt", "apertis", "opencode_go", "kimi_code", "minimax", "zhipu", "zai", "charm_hyper", "zenmux", "commandcode", "deepseek", "ollama", "mistral"}},
 		{Name: "status", Type: field.TypeEnum, Enums: []string{"available", "warning", "exhausted", "unknown"}},
 		{Name: "quota_data", Type: field.TypeJSON},
 		{Name: "next_reset_at", Type: field.TypeTime, Nullable: true},
@@ -706,6 +802,7 @@ var (
 		{Name: "hash", Type: field.TypeString, Size: 64},
 		{Name: "data", Type: field.TypeBytes, SchemaType: map[string]string{"mysql": "mediumblob"}},
 		{Name: "created_at", Type: field.TypeTime, Default: schema.Expr("CURRENT_TIMESTAMP")},
+		{Name: "encoding", Type: field.TypeInt16, Default: 0},
 	}
 	// RequestBodyChunksTable holds the schema information for the "request_body_chunks" table.
 	RequestBodyChunksTable = &schema.Table{
@@ -1207,7 +1304,11 @@ var (
 		ModelsTable,
 		OidcIdentitiesTable,
 		PluginsTable,
+		PluginSchedulesTable,
+		PluginScheduleRunsTable,
 		PluginStoragesTable,
+		PluginTableOperationsTable,
+		PluginTableStoragesTable,
 		ProjectsTable,
 		PromptsTable,
 		PromptProtectionRulesTable,

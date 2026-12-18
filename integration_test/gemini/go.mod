@@ -1,8 +1,8 @@
 module github.com/looplj/axonhub/gemini_test
 
-go 1.26.0
+go 1.27.5
 
-require google.golang.org/genai v1.77.0
+require google.golang.org/genai v1.82.0
 
 require (
 	cloud.google.com/go v0.123.0 // indirect

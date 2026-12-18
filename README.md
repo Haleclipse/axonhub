@@ -247,7 +247,7 @@
 | **图片生成（Image Generation）** | ✅ Done | 图片生成 | [Image Generation](docs/zh/api-reference/image-generation.md) |
 | **重排序（Rerank）** | ✅ Done | 结果排序 | [Rerank API](docs/zh/api-reference/rerank-api.md) |
 | **嵌入（Embedding）** | ✅ Done | 向量嵌入生成 | [Embedding API](docs/zh/api-reference/embedding-api.md) |
-| **实时对话（Realtime）** | 📝 Todo | 实时对话功能 | - |
+| **实时对话（Realtime）** | ✅ Done | 实时对话功能 | [Realtime API](docs/zh/api-reference/realtime.md) |
 
 ---
 
@@ -275,6 +275,10 @@
 ## 🚀 部署指南 | Deployment Guide
 
 让你的 Agent 读取并遵循 [`deploy-axonhub`](https://github.com/looplj/axonhub-skills/blob/main/deploy-axonhub/SKILL.md) 来部署 AxonHub。
+
+如需在子路径部署，请设置 `server.base_path: /axonhub`（或环境变量 `AXONHUB_SERVER_BASE_PATH=/axonhub`），重启后让反向代理保留完整请求路径。网页地址为 `/axonhub/`，OpenAI 兼容 API 地址为 `/axonhub/v1`，健康检查使用 `/axonhub/health`。
+
+To serve AxonHub under a URL prefix, set `server.base_path: /axonhub` (or `AXONHUB_SERVER_BASE_PATH=/axonhub`) and restart. Configure your reverse proxy to forward the full request path. The dashboard is at `/axonhub/`, the OpenAI-compatible API base is `/axonhub/v1`, and health probes use `/axonhub/health`.
 
 ---
 

@@ -3,10 +3,12 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/transformer/shared"
@@ -120,6 +122,44 @@ func TestRequestFromLLM(t *testing.T) {
 			tt.validate(t, result)
 		})
 	}
+}
+
+func TestRequestFromLLM_PromptCacheKeyFallbackLength(t *testing.T) {
+	tests := []struct {
+		name      string
+		sessionID string
+		unchanged bool
+	}{
+		{name: "short chat session", sessionID: "chat-session", unchanged: true},
+		{name: "64-character chat session", sessionID: strings.Repeat("s", 64), unchanged: true},
+		{name: "65-character chat session", sessionID: strings.Repeat("t", 65)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := shared.WithSessionID(context.Background(), tt.sessionID)
+			req := RequestFromLLM(ctx, &llm.Request{}, ReasoningFieldNone)
+			require.NotNil(t, req.PromptCacheKey)
+
+			got := *req.PromptCacheKey
+			if tt.unchanged {
+				require.Equal(t, tt.sessionID, got)
+				return
+			}
+
+			require.Len(t, got, 32)
+			require.Regexp(t, `^[0-9a-f]{32}$`, got)
+			require.Equal(t, got, *RequestFromLLM(ctx, &llm.Request{}, ReasoningFieldNone).PromptCacheKey)
+		})
+	}
+
+	t.Run("long client key remains unchanged", func(t *testing.T) {
+		clientKey := strings.Repeat("client-key-", 8)
+		ctx := shared.WithSessionID(context.Background(), strings.Repeat("session-", 12))
+		req := RequestFromLLM(ctx, &llm.Request{PromptCacheKey: lo.ToPtr(clientKey)}, ReasoningFieldNone)
+		require.NotNil(t, req.PromptCacheKey)
+		require.Equal(t, clientKey, *req.PromptCacheKey)
+	})
 }
 
 func TestRequestFromLLM_FiltersResponsesCustomTools(t *testing.T) {
@@ -1084,4 +1124,39 @@ func TestChoice_ToLLMChoice_NormalizesSensitiveFinishReason(t *testing.T) {
 	require.Equal(t, "length", convert("length"))
 	require.Equal(t, "safety", convert("safety"))
 	require.Equal(t, "Sensitive", convert("Sensitive"), "alias match must stay exact")
+}
+
+func TestToolCallFromLLM_OmitsMistralIndex(t *testing.T) {
+	dropped := ToolCallFromLLM(llm.ToolCall{
+		ID:   "call_1",
+		Type: "function",
+		Function: llm.FunctionCall{
+			Name:      "lookup",
+			Arguments: "{}",
+		},
+		Index: 3,
+		TransformerMetadata: map[string]any{
+			TransformerMetadataKeyMistralDropIndex: true,
+		},
+	})
+	encoded, err := json.Marshal(dropped)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(encoded, "index").Exists())
+	require.Equal(t, "call_1", gjson.GetBytes(encoded, "id").String())
+	require.Equal(t, "function", gjson.GetBytes(encoded, "type").String())
+	require.True(t, gjson.GetBytes(encoded, "function").Exists())
+
+	kept := ToolCallFromLLM(llm.ToolCall{
+		ID:   "call_2",
+		Type: "function",
+		Function: llm.FunctionCall{
+			Name:      "lookup",
+			Arguments: "{}",
+		},
+		Index: 0,
+	})
+	encoded, err = json.Marshal(kept)
+	require.NoError(t, err)
+	require.True(t, gjson.GetBytes(encoded, "index").Exists())
+	require.Equal(t, int64(0), gjson.GetBytes(encoded, "index").Int())
 }

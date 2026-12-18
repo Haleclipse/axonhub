@@ -93,6 +93,7 @@ func (r *channelResolver) Credentials(ctx context.Context, obj *ent.Channel) (*o
 
 	if obj.Type != channel.TypeGeminiVertex {
 		creds.VertexAPIKeys = nil
+		creds.VertexServiceAccounts = nil
 	}
 
 	if len(apiKeys) == 0 {
@@ -743,22 +744,25 @@ func (r *mutationResolver) ClearChannelOverrideTemplates(ctx context.Context, in
 
 // SyncChannelModels is the resolver for the syncChannelModels field.
 func (r *mutationResolver) SyncChannelModels(ctx context.Context, channelID objects.GUID, pattern *string) (*SyncChannelModelsPayload, error) {
-	ch, err := r.channelService.SyncChannelModels(ctx, channelID.ID, pattern)
-	if err != nil {
+	result, err := r.channelService.SyncChannelModels(ctx, channelID.ID, pattern)
+	if err != nil && (result == nil || !result.Fallback || result.Type != channel.TypeCodex) {
 		return nil, err
 	}
 
 	// manual_models is nullable in the schema; normalize nil so the non-null
 	// payload field never resolves to null.
-	manualModels := ch.ManualModels
+	manualModels := result.ManualModels
 	if manualModels == nil {
 		manualModels = []string{}
 	}
 
 	return &SyncChannelModelsPayload{
-		ChannelID:       channelID,
-		SupportedModels: ch.SupportedModels,
-		ManualModels:    manualModels,
+		ChannelID:                 channelID,
+		SupportedModels:           result.SupportedModels,
+		ManualModels:              manualModels,
+		Fallback:                  result.Fallback,
+		CodexCatalogVersion:       result.CodexCatalogVersion,
+		CodexCatalogSkippedReason: result.CodexCatalogSkippedReason,
 	}, nil
 }
 
@@ -980,6 +984,19 @@ func (r *queryResolver) QueryChannels(ctx context.Context, input biz.QueryChanne
 		input.OrderBy.Field = ent.DefaultChannelOrder.Field
 	}
 	return r.channelService.QueryChannels(ctx, input)
+}
+
+// QueryRequests is the resolver for the queryRequests field.
+func (r *queryResolver) QueryRequests(ctx context.Context, input biz.QueryRequestsInput) (*ent.RequestConnection, error) {
+	if err := validatePaginationArgs(input.First, input.Last); err != nil {
+		return nil, err
+	}
+
+	if input.OrderBy != nil && input.OrderBy.Field.String() == "CREATED_AT" {
+		input.OrderBy.Field = ent.DefaultRequestOrder.Field
+	}
+
+	return r.requestService.QueryRequests(ctx, input)
 }
 
 // APIKeyQuotaUsages is the resolver for the apiKeyQuotaUsages field.

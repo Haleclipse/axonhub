@@ -3,6 +3,7 @@ package llm
 type RequestType string
 
 const (
+	RequestTypeRealtime   RequestType = "realtime"
 	RequestTypeChat       RequestType = "chat"
 	RequestTypeEmbedding  RequestType = "embedding"
 	RequestTypeRerank     RequestType = "rerank"
@@ -45,6 +46,7 @@ func AllRequestTypes() []RequestType {
 		RequestTypeAlphaSearch,
 		RequestTypeSystemOne,
 		RequestTypeDecisions,
+		RequestTypeRealtime,
 	}
 }
 
@@ -55,9 +57,12 @@ func (r RequestType) String() string {
 type APIFormat string
 
 const (
-	APIFormatOpenAIChatCompletion APIFormat = "openai/chat_completions"
-	APIFormatOpenAICompletion     APIFormat = "openai/completions"
-	APIFormatOpenAIResponse       APIFormat = "openai/responses"
+	APIFormatOpenAIRealtime          APIFormat = "openai/realtime"
+	APIFormatOpenAIRealtimeWebSocket APIFormat = "openai/realtime-ws"
+	APIFormatQwenRealtimeWebSocket   APIFormat = "qwen/realtime-ws"
+	APIFormatOpenAIChatCompletion    APIFormat = "openai/chat_completions"
+	APIFormatOpenAICompletion        APIFormat = "openai/completions"
+	APIFormatOpenAIResponse          APIFormat = "openai/responses"
 	// APIFormatOpenAIResponseWebSocket identifies the Responses WebSocket protocol
 	// for endpoint selection, transformation and persisted request/trace metadata.
 	APIFormatOpenAIResponseWebSocket APIFormat = "openai/responses-ws"
@@ -74,6 +79,7 @@ const (
 	APIFormatOpenAIModeration    APIFormat = "openai/moderations"
 	APIFormatOpenAIAlphaSearch   APIFormat = "openai/alpha_search"
 	APIFormatGeminiContents      APIFormat = "gemini/contents"
+	APIFormatGeminiInteractions  APIFormat = "gemini/interactions"
 	APIFormatAnthropicMessage    APIFormat = "anthropic/messages"
 	APIFormatAiSDKText           APIFormat = "aisdk/text"
 	APIFormatAiSDKDataStream     APIFormat = "aisdk/datastream"
@@ -124,6 +130,7 @@ func AllAPIFormats() []APIFormat {
 		APIFormatOpenAIModeration,
 		APIFormatOpenAIAlphaSearch,
 		APIFormatGeminiContents,
+		APIFormatGeminiInteractions,
 		APIFormatAnthropicMessage,
 		APIFormatAiSDKText,
 		APIFormatAiSDKDataStream,
@@ -137,6 +144,9 @@ func AllAPIFormats() []APIFormat {
 		APIFormatZenmuxVideo,
 		APIFormatModelScopeImage,
 		APIFormatCommandCodeGenerate,
+		APIFormatOpenAIRealtimeWebSocket,
+		APIFormatOpenAIRealtime,
+		APIFormatQwenRealtimeWebSocket,
 	}
 }
 

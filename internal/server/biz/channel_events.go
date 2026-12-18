@@ -167,9 +167,13 @@ func credentialEventRef(oauth bool, key string) *events.CredentialRef {
 		return nil
 	}
 
+	masked := events.Mask(key)
+	if strings.HasPrefix(key, "vertex-sa:") {
+		masked = "vertex-sa:****" + key[len(key)-4:]
+	}
 	return &events.CredentialRef{
 		Fingerprint: events.Fingerprint(key),
-		Masked:      events.Mask(key),
+		Masked:      masked,
 	}
 }
 
@@ -197,6 +201,16 @@ func channelStatusAfterCredentialChange(ch *ent.Channel, disabledKeys []objects.
 func channelIsAllKeysDisabled(ch *ent.Channel) bool {
 	return ch != nil && ch.Status == channel.StatusDisabled && ch.AutoDisabledAt != nil &&
 		ch.ErrorMessage != nil && strings.HasPrefix(*ch.ErrorMessage, allKeysDisabledErrorPrefix)
+}
+
+// isScheduledAutoDisabled reports whether the channel is disabled by its
+// wall-clock schedule (the sweep's reason marker, so a scheduled disable
+// never matches channelIsAllKeysDisabled). API-key paths must not take such
+// a disable over: overwriting the reason and clearing the stored re-enable
+// expiry would cancel the planned downtime.
+func isScheduledAutoDisabled(ch *ent.Channel) bool {
+	return ch != nil && ch.Status == channel.StatusDisabled && ch.AutoDisabledAt != nil &&
+		ch.ErrorMessage != nil && *ch.ErrorMessage == scheduledDisableReason
 }
 
 func rfc3339OrNil(value *time.Time) any {

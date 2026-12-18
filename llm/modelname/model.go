@@ -87,6 +87,11 @@ func reportedModel(body []byte, format llm.APIFormat, eventType string, stream b
 		}
 	case llm.APIFormatGeminiContents, llm.APIFormatGeminiEmbedding:
 		return jsonModel(body, "modelVersion", "response.modelVersion")
+	case llm.APIFormatGeminiInteractions:
+		if !stream {
+			return jsonModel(body, "model")
+		}
+		return jsonModel(body, "interaction.model")
 	case llm.APIFormatCommandCodeGenerate:
 		// Only the NDJSON finish-step part reports the provider model; the
 		// non-stream body is aggregated by the transformer and carries the

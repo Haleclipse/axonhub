@@ -34,10 +34,15 @@ var (
 // Keep this table aligned with the outbound wire encoders in llm/transformer.
 // Controls absent from a protocol are intentionally not reserved globally.
 var attemptProtocolControls = map[llm.APIFormat]protocolControls{
-	llm.APIFormatOpenAIChatCompletion: chatControls,
-	llm.APIFormatOpenAICompletion:     chatControls,
-	llm.APIFormatOpenAIResponse:       chatControls,
-	llm.APIFormatAnthropicMessage:     chatControls,
+	// Realtime currently bypasses request/attempt rewriting. Reserve control
+	// envelopes explicitly so a future hook cannot change routing or session type.
+	llm.APIFormatOpenAIRealtime:          {exact: []string{"model", "type", "session", "response"}},
+	llm.APIFormatOpenAIRealtimeWebSocket: {exact: []string{"model", "type", "session", "response"}},
+	llm.APIFormatQwenRealtimeWebSocket:   {exact: []string{"model", "type", "session", "response"}},
+	llm.APIFormatOpenAIChatCompletion:    chatControls,
+	llm.APIFormatOpenAICompletion:        chatControls,
+	llm.APIFormatOpenAIResponse:          chatControls,
+	llm.APIFormatAnthropicMessage:        chatControls,
 	// ollama/outbound.go explicitly writes false because Ollama defaults to true.
 	llm.APIFormatOllamaChat: {exact: []string{"model"}, defaults: map[string]json.RawMessage{"stream": json.RawMessage("true")}},
 	// responses/protocol_codec.go and buildWebSocketCreatePayload normalize the frame.
@@ -47,7 +52,8 @@ var attemptProtocolControls = map[llm.APIFormat]protocolControls{
 	// audio_outbound.go: absent stream_format selects binary audio, not SSE.
 	llm.APIFormatOpenAISpeech: {exact: []string{"model"}, defaults: map[string]json.RawMessage{"stream_format": json.RawMessage(`"audio"`)}},
 	// gemini/outbound.go encodes model and generateContent/streamGenerateContent in URL.
-	llm.APIFormatGeminiContents: {endpointModel: true, endpointStream: true},
+	llm.APIFormatGeminiContents:     {endpointModel: true, endpointStream: true},
+	llm.APIFormatGeminiInteractions: {exact: []string{"model", "store", "background", "previous_interaction_id", "agent"}, defaults: map[string]json.RawMessage{"stream": json.RawMessage("false")}},
 	// gemini/embedding.go repeats models/<id> inside batch request items.
 	llm.APIFormatGeminiEmbedding:       {endpointModel: true, embeddingModels: true},
 	llm.APIFormatOpenAIResponseCompact: modelControls,

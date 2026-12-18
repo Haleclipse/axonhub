@@ -44,6 +44,9 @@ type Request struct {
 	// APIFormat is the format of the API response,ref to llm.APIFormat.
 	APIFormat string `json:"api_format"`
 
+	// StreamDecoder overrides Content-Type based decoding for this outbound request.
+	StreamDecoder StreamDecoderFactory `json:"-"`
+
 	// Raw HTTP request for advanced use cases
 	RawRequest *http.Request `json:"-"`
 
@@ -56,13 +59,15 @@ type Request struct {
 
 	// SkipInboundQueryMerge when set to true, prevents query parameters from the original
 	// inbound request from being merged into this request during MergeInboundRequest.
-	SkipInboundQueryMerge bool                               `json:"-"`
-	OnResponseHeaders     func(context.Context, http.Header) `json:"-"`
+	SkipInboundQueryMerge bool `json:"-"`
 
-	// StreamDecoder, when set, decodes the streaming response body regardless of
-	// the response Content-Type. Use it for providers whose stream framing is fixed
-	// by protocol but whose declared Content-Type is wrong (e.g. NDJSON labeled text/event-stream).
-	StreamDecoder StreamDecoderFactory `json:"-"`
+	// SkipInboundHeaderFilter when non-nil, prevents matching inbound headers
+	// (passed in http.CanonicalHeaderKey form) from being merged during
+	// MergeInboundRequest, avoiding in-place mutation of shared inbound headers
+	// across retries and channel switches.
+	SkipInboundHeaderFilter func(canonicalKey string) bool `json:"-"`
+
+	OnResponseHeaders func(context.Context, http.Header) `json:"-"`
 }
 
 func (r *Request) ObserveResponseHeaders(ctx context.Context, headers http.Header) {

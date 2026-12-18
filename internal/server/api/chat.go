@@ -15,6 +15,7 @@ import (
 
 	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/log"
+	"github.com/looplj/axonhub/internal/server/middleware"
 	"github.com/looplj/axonhub/internal/server/orchestrator"
 	"github.com/looplj/axonhub/internal/server/safeguards"
 	"github.com/looplj/axonhub/llm"
@@ -88,6 +89,13 @@ func (handlers *ChatCompletionHandlers) ChatCompletion(c *gin.Context) {
 }
 
 func (handlers *ChatCompletionHandlers) ChatCompletionWithRequest(c *gin.Context, genericReq *httpclient.Request) {
+	if genericReq != nil {
+		cancel := middleware.SelectLLMTimeout(c, requestStreams(genericReq))
+		defer cancel()
+		if genericReq.RawRequest != nil {
+			genericReq.RawRequest = genericReq.RawRequest.WithContext(c.Request.Context())
+		}
+	}
 	started := time.Now()
 	ctx := c.Request.Context()
 
@@ -117,6 +125,7 @@ func (handlers *ChatCompletionHandlers) ChatCompletionWithRequest(c *gin.Context
 	processCtx := ctx
 	var abortUpstream context.CancelFunc
 	if evaluator != nil {
+		ctx = orchestrator.WithSafeguardsParent(ctx)
 		processCtx, abortUpstream = context.WithCancel(ctx)
 		defer abortUpstream()
 	}
@@ -167,7 +176,7 @@ func (handlers *ChatCompletionHandlers) ChatCompletionWithRequest(c *gin.Context
 		c.Header("Access-Control-Allow-Origin", "*")
 
 		source := wrapAnthropicInputUsage(result.ChatCompletionStream, genericReq, newInputUsageCalibration(ctx, handlers.inputUsageCache, result.Route, started))
-		source = wrapSafeguardsStream(ctx, source, evaluator, abortUpstream)
+		source = wrapSafeguardsStream(ctx, source, evaluator, abortUpstream, result.ReleaseChannelAdmission)
 		stream := newUpstreamErrorStream(ctx, source, handlers.ChatCompletionOrchestrator.SystemService)
 		if strings.HasSuffix(genericReq.Path, "/responses") {
 			stream = primeCodexTurnStateHeader(c.Writer.Header(), stream)

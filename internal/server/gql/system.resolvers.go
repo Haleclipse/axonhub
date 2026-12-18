@@ -14,6 +14,7 @@ import (
 	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/build"
 	"github.com/looplj/axonhub/internal/contexts"
+	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/internal/scopes"
@@ -82,8 +83,31 @@ func (r *mutationResolver) UpdateBrandSettings(ctx context.Context, input Update
 }
 
 // UpdateStoragePolicy is the resolver for the updateStoragePolicy field.
-func (r *mutationResolver) UpdateStoragePolicy(ctx context.Context, input biz.StoragePolicy) (bool, error) {
-	err := r.systemService.SetStoragePolicy(ctx, &input)
+func (r *mutationResolver) UpdateStoragePolicy(ctx context.Context, input biz.UpdateStoragePolicyInput) (bool, error) {
+	if err := authz.RequireScope(ctx, scopes.ScopeWriteSettings); err != nil {
+		return false, err
+	}
+
+	var discardBase64Media bool
+	if input.DiscardBase64Media != nil {
+		discardBase64Media = *input.DiscardBase64Media
+	} else {
+		policy, err := r.systemService.StoragePolicy(ctx)
+		if err != nil {
+			return false, fmt.Errorf("failed to get storage policy: %w", err)
+		}
+		discardBase64Media = policy.DiscardBase64Media
+	}
+
+	err := r.systemService.SetStoragePolicy(ctx, &biz.StoragePolicy{
+		StoreChunks:        input.StoreChunks,
+		LivePreview:        input.LivePreview,
+		StoreRequestBody:   input.StoreRequestBody,
+		DiscardBase64Media: discardBase64Media,
+		RequestBodyZstd:    input.RequestBodyZstd,
+		StoreResponseBody:  input.StoreResponseBody,
+		CleanupOptions:     input.CleanupOptions,
+	})
 	if err != nil {
 		return false, fmt.Errorf("failed to update storage policy: %w", err)
 	}
@@ -312,8 +336,10 @@ func (r *mutationResolver) TriggerGcCleanup(ctx context.Context, input gc.Trigge
 			}
 		}()
 
-		// Use a detached context with system bypass for background execution
-		bgCtx := authz.WithSystemBypass(context.WithoutCancel(ctx), "manual-gc-cleanup")
+		// WithoutCancel keeps context values. Let the worker open new transactions
+		// instead of reusing the GraphQL transaction, which closes with the mutation.
+		bgCtx := ent.NewTxContext(context.WithoutCancel(ctx), nil)
+		bgCtx = authz.WithSystemBypass(bgCtx, "manual-gc-cleanup")
 		_ = r.gcWorker.RunCleanupNow(bgCtx, input)
 	}()
 
@@ -386,7 +412,7 @@ func (r *mutationResolver) UpdateCatalogSettings(ctx context.Context, input Upda
 	}
 
 	if r.catalogService != nil {
-		r.catalogService.Invalidate()
+		r.catalogService.InvalidateAfterCommit(ctx)
 	}
 
 	return true, nil
@@ -844,9 +870,18 @@ func (r *queryResolver) ClaudeCodeSafeguardsSettings(ctx context.Context) (*biz.
 	return r.systemService.ClaudeCodeSafeguardsSettings(ctx)
 }
 
+// RequestBodyZstd is the resolver for the requestBodyZstd field.
+func (r *storagePolicyResolver) RequestBodyZstd(ctx context.Context, obj *biz.StoragePolicy) (bool, error) {
+	return r.systemService.RequestBodyZstdEnabled(obj), nil
+}
+
 // ProviderQuotaCollectionSettings returns ProviderQuotaCollectionSettingsResolver implementation.
 func (r *Resolver) ProviderQuotaCollectionSettings() ProviderQuotaCollectionSettingsResolver {
 	return &providerQuotaCollectionSettingsResolver{r}
 }
 
+// StoragePolicy returns StoragePolicyResolver implementation.
+func (r *Resolver) StoragePolicy() StoragePolicyResolver { return &storagePolicyResolver{r} }
+
 type providerQuotaCollectionSettingsResolver struct{ *Resolver }
+type storagePolicyResolver struct{ *Resolver }

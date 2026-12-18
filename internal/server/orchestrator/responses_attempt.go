@@ -36,6 +36,14 @@ func newResponsesContinuation(store *responsesSessionStore, body []byte) *respon
 	return &responsesContinuation{store: store, original: body, previous: gjson.GetBytes(body, "previous_response_id").String(), capture: &responsesCompletion{}}
 }
 
+type responsesWarmupAcceptedKey struct{}
+
+// WithResponsesWarmupAccepted releases the adapter's cached warmup after local
+// channel admission, before reserving space for its replacement transcript.
+func WithResponsesWarmupAccepted(ctx context.Context, accept func()) context.Context {
+	return context.WithValue(ctx, responsesWarmupAcceptedKey{}, accept)
+}
+
 type responsesAttemptTarget struct {
 	origin     shared.ResponsesOrigin
 	forwardsID bool
@@ -61,13 +69,8 @@ func prepareResponsesAttemptBodyWithRequest(ctx context.Context, p *PersistentOu
 		if _, ok := shared.GetSessionScope(ctx); !ok {
 			return nil, shared.ResponsesRecoveryError()
 		}
-		if lane := shared.GetResponsesLane(ctx); lane != nil {
-			record := lane.Record()
-			if record.ID == c.previous {
-				c.owner = &record
-			}
-		} else if c.store != nil {
-			c.owner = loadResponsesContinuationOwner(ctx, c)
+		if err := c.loadOwner(ctx); err != nil {
+			return nil, err
 		}
 		if c.owner != nil && c.owner.Snapshot != nil {
 			size := rawResponseSessionValuesSize(c.owner.Snapshot.Input) + rawResponseSessionValuesSize(c.owner.Snapshot.Output) + len(payload["input"])
@@ -121,47 +124,32 @@ func prepareResponsesAttemptBodyWithRequest(ctx context.Context, p *PersistentOu
 	}
 	c.input = nil
 	c.retain = c.complete && !native && len(payload["input"]) <= 64<<20
-	if c.retain {
-		if lane := shared.GetResponsesLane(ctx); lane != nil {
-			c.lane = lane
-			c.retentionBytes = len(payload["input"])
-			if !lane.Budget().Replace(0, c.retentionBytes) {
-				c.retentionBytes, c.retain = 0, false
-			}
-		}
-	}
-	if c.retain {
-		c.input = responseSessionInputItems(payload["input"])
-	}
-	if lane := shared.GetResponsesLane(ctx); lane != nil {
-		c.capture.metadataOnly = native || !c.retain
-		if !c.capture.metadataOnly {
-			c.capture.budget = lane.Budget()
-		}
-	}
 	return body, nil
 }
 
-func loadResponsesContinuationOwner(ctx context.Context, c *responsesContinuation) *shared.ResponsesRecord {
+func (c *responsesContinuation) loadOwner(ctx context.Context) error {
+	if c.owner != nil {
+		return nil
+	}
 	if lane := shared.GetResponsesLane(ctx); lane != nil {
 		record := lane.Record()
 		if record.ID == c.previous {
-			return &record
+			c.owner = &record
 		}
 		return nil
 	}
 	if c.store == nil {
 		return nil
 	}
-	record := c.store.lookupOrLoad(ctx, c.previous)
-	if record == nil {
-		return nil
+	record, err := c.store.lookupOrLoad(ctx, c.previous)
+	if err != nil || record == nil {
+		return err
 	}
-	owner := &shared.ResponsesRecord{ID: c.previous, Origin: record.origin}
+	c.owner = &shared.ResponsesRecord{ID: c.previous, Origin: record.origin}
 	if record.complete {
-		owner.Snapshot = &shared.ResponsesSnapshot{Input: record.input, Output: record.output}
+		c.owner.Snapshot = &shared.ResponsesSnapshot{Input: record.input, Output: record.output}
 	}
-	return owner
+	return nil
 }
 
 func selectResponsesContinuationCandidate(ctx context.Context, p *PersistentOutboundTransformer, request *llm.Request) error {
@@ -169,8 +157,8 @@ func selectResponsesContinuationCandidate(ctx context.Context, p *PersistentOutb
 	if c == nil || c.previous == "" {
 		return nil
 	}
-	if c.owner == nil {
-		c.owner = loadResponsesContinuationOwner(ctx, c)
+	if err := c.loadOwner(ctx); err != nil {
+		return err
 	}
 	if c.owner == nil || c.owner.Snapshot != nil {
 		return nil
@@ -321,18 +309,6 @@ func verifyResponsesAttempt(p *PersistentOutboundTransformer) pipeline.Middlewar
 		}
 		if c.complete && !gjson.GetBytes(request.Body, "previous_response_id").Exists() && responses.IsResponsesFormat(llm.APIFormat(request.APIFormat)) {
 			c.snapshotBody = request.Body
-			if c.retain {
-				input := gjson.GetBytes(request.Body, "input")
-				if c.lane != nil && !c.lane.Budget().Replace(c.retentionBytes, len(input.Raw)) {
-					c.releaseRetention()
-					c.retain, c.input = false, nil
-				} else {
-					if c.lane != nil {
-						c.retentionBytes = len(input.Raw)
-					}
-					c.input = responseSessionInputItems([]byte(input.Raw))
-				}
-			}
 		}
 		if attempt := shared.GetResponsesAttempt(ctx); attempt != nil {
 			if c.owner != nil && originMatches(c.owner.Origin, origin) && gjson.GetBytes(request.Body, "previous_response_id").Exists() {

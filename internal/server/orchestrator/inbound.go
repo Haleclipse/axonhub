@@ -39,6 +39,8 @@ const (
 //
 //nolint:containedctx // Checked.
 type InboundPersistentStream struct {
+	current *httpclient.StreamEvent
+
 	ctx             context.Context
 	stream          streams.Stream[*httpclient.StreamEvent]
 	request         *ent.Request
@@ -90,15 +92,26 @@ func NewInboundPersistentStream(
 }
 
 func (ts *InboundPersistentStream) Next() bool {
-	return ts.stream.Next()
+	ts.current = nil
+	if !ts.stream.Next() {
+		return false
+	}
+	ts.recordCurrent()
+	return true
 }
 
 func (ts *InboundPersistentStream) ExpectedStreamChoices() int {
 	return ts.terminalTracker.expectedChoices
 }
 
+// Current is a cached read; repeated reads must not duplicate persisted chunks.
 func (ts *InboundPersistentStream) Current() *httpclient.StreamEvent {
+	return ts.current
+}
+
+func (ts *InboundPersistentStream) recordCurrent() {
 	event := ts.stream.Current()
+	ts.current = event
 	if event != nil {
 		// For raw binary audio chunks (TTS stream_format=audio), persist only a size
 		// summary to avoid buffering the full audio payload in memory.
@@ -117,8 +130,6 @@ func (ts *InboundPersistentStream) Current() *httpclient.StreamEvent {
 			}
 		}
 	}
-
-	return event
 }
 
 // IsTerminalStreamEvent classifies one event with the default single-choice
@@ -149,6 +160,9 @@ func classifyAcceptedTerminalEvent(event *httpclient.StreamEvent) streamTerminal
 	eventType := event.Type
 	jsonEventType := gjson.GetBytes(event.Data, "type").String()
 	responseStatus := gjson.GetBytes(event.Data, "response.status").String()
+	if eventType == "interaction.completed" || gjson.GetBytes(event.Data, "event_type").String() == "interaction.completed" {
+		responseStatus = gjson.GetBytes(event.Data, "interaction.status").String()
+	}
 
 	// Standalone errors can arrive before response.created and have no response status.
 	if eventType == "error" || jsonEventType == "error" {
@@ -294,6 +308,11 @@ func (ts *InboundPersistentStream) Close() error {
 	ts.closed = true
 	ts.closeMu.Unlock()
 	defer close(ts.closeDone)
+	if ts.lifecycle != nil {
+		// Return channel admission only after downstream delivery, stream cleanup,
+		// and final request persistence have completed.
+		defer ts.lifecycle.ReleaseAdmission()
+	}
 
 	// The lifecycle finalizes the upstream attempt before the chain is closed:
 	// closing the chain may cancel the attempt's transport before its tail is read.

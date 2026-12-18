@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/99designs/gqlgen/graphql/playground"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/fx"
@@ -19,6 +20,7 @@ import (
 	"github.com/looplj/axonhub/internal/server/gql/openapi"
 	"github.com/looplj/axonhub/internal/server/middleware"
 	"github.com/looplj/axonhub/internal/server/plugin"
+	"github.com/looplj/axonhub/internal/server/realtime"
 	"github.com/looplj/axonhub/internal/server/static"
 )
 
@@ -27,7 +29,9 @@ type Handlers struct {
 
 	Graphql            *gql.GraphqlHandler
 	OpenAPIGraphql     *openapi.GraphqlHandler
+	APIKey             *api.APIKeyHandlers
 	OpenAI             *api.OpenAIHandlers
+	Realtime           *api.RealtimeHandlers
 	Doubao             *api.DoubaoHandlers
 	Anthropic          *api.AnthropicHandlers
 	Gemini             *api.GeminiHandlers
@@ -65,7 +69,7 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 	server.Use(middleware.WithIPAccessControl(ipAccessControl))
 
 	// Serve static frontend files
-	server.NoRoute(static.Handler())
+	server.NoRoute(static.Handler(server.Config.BasePath))
 
 	server.Use(middleware.AccessLog())
 	server.Use(middleware.WithEntClient(client))
@@ -126,9 +130,12 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 	adminGroup := server.Group(adminGroupPath, middleware.WithJWTAuth(services.AuthService), middleware.WithProjectID())
 	// 管理员路由 - 使用 JWT 认证
 	{
-		adminGroup.GET("/playground", middleware.WithTimeout(server.Config.RequestTimeout), func(c *gin.Context) {
-			handlers.Graphql.Playground.ServeHTTP(c.Writer, c.Request)
-		})
+		adminGroup.GET(
+			"/playground",
+			middleware.WithTimeout(server.Config.RequestTimeout),
+			gin.WrapH(playground.Handler("AxonHub", server.Config.BasePath+adminGroupPath+"/graphql")),
+		)
+		adminGroup.POST("/realtime/reconcile", middleware.WithTimeout(server.Config.RequestTimeout), handlers.Realtime.ReconcileAudit)
 		adminGroup.POST("/invitations", handlers.Invitation.Create)
 
 		adminGroup.POST("/codex/oauth/start", handlers.Codex.StartOAuth)
@@ -153,7 +160,8 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 		// Playground API with channel specification support
 		adminGroup.POST(
 			"/playground/chat",
-			middleware.WithTimeout(server.Config.LLMRequestTimeout),
+			middleware.WithLLMTimeout(server.Config.LLMRequestTimeout, server.Config.LLMStreamRequestTimeout),
+			middleware.WithStreamIdleTimeout(server.Config.LLMStreamIdleTimeout),
 			middleware.WithSource(request.SourcePlayground),
 			handlers.Playground.ChatCompletion,
 		)
@@ -211,31 +219,54 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 		openAPIGroup.POST("/v1/graphql", func(c *gin.Context) {
 			handlers.OpenAPIGraphql.Graphql.ServeHTTP(c.Writer, c.Request)
 		})
-		openAPIGroup.GET("/v1/playground", func(c *gin.Context) {
-			handlers.OpenAPIGraphql.Playground.ServeHTTP(c.Writer, c.Request)
-		})
+		openAPIGroup.GET(
+			"/v1/playground",
+			gin.WrapH(playground.Handler("AxonHub", server.Config.BasePath+openAPIGroup.BasePath()+"/v1/graphql")),
+		)
 
 		openAPIGroup.POST("/webhook/echo", handlers.System.WebhookEcho)
 	}
 
+	// Self usage requires a real API key even when API authentication is disabled.
+	// This route is separate from the service-account-only management OpenAPI.
+	usageGroup := server.Group(
+		"/",
+		middleware.WithIPBlocklist(services.SystemService),
+		middleware.WithStrictAPIKeyConfig(services.AuthService, &middleware.APIKeyConfig{
+			Headers:       []string{"Authorization"},
+			RequireBearer: true,
+		}),
+		middleware.WithTimeout(server.Config.RequestTimeout),
+	)
+	usageGroup.GET("/v1/usage", handlers.APIKey.Usage)
+
 	registerCodexRoutes(server, handlers, services)
 
+	serverPluginMiddleware := middleware.WithServerPluginMiddleware(services.PluginManager)
 	apiMiddlewares := []gin.HandlerFunc{
+		middleware.WithStreamIdleTimeout(server.Config.LLMStreamIdleTimeout),
 		middleware.WithIPBlocklist(services.SystemService),
 		middleware.WithAPIKeyConfig(services.AuthService, nil),
+		serverPluginMiddleware,
 		middleware.WithSource(request.SourceAPI),
 		middleware.WithThread(server.Config.Trace, services.ThreadService),
 		middleware.WithTrace(server.Config.Trace, services.TraceService),
 	}
 	apiGroup := server.Group("/", append([]gin.HandlerFunc{
-		middleware.WithTimeout(server.Config.LLMRequestTimeout),
+		middleware.WithLLMTimeout(server.Config.LLMRequestTimeout, server.Config.LLMStreamRequestTimeout),
 	}, apiMiddlewares...)...)
 
 	// WebSocket mode owns a long-lived connection and applies its processing
 	// timeout per response.create event, so it must not inherit the ordinary
 	// single-request timeout from apiGroup.
 	responsesWebSocketGroup := server.Group("/", apiMiddlewares...)
-	responsesWebSocketGroup.GET("/v1/responses", handlers.OpenAI.CreateResponseWebSocket(server.Config.LLMRequestTimeout))
+	responsesWebSocketGroup.GET("/v1/responses", handlers.OpenAI.CreateResponseWebSocket(server.Config.LLMStreamRequestTimeout))
+
+	// Realtime owns its lifetime and never inherits no-auth fallback, body capture or HTTP LLM timeouts.
+	realtimeGroup := server.Group("/", api.RealtimeBoundary(), middleware.WithIPBlocklist(services.SystemService),
+		middleware.WithStrictAPIKeyConfig(services.AuthService, &middleware.APIKeyConfig{Headers: []string{"Authorization"}, RequireBearer: true}),
+		middleware.WithSource(request.SourceAPI))
+	registerRealtimeRoutes(realtimeGroup, handlers.Realtime, server.Config.Realtime)
 
 	{
 		openaiGroup := apiGroup.Group("/v1")
@@ -296,14 +327,19 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 
 	{
 		registerGeminiRoutes := func(group *gin.RouterGroup) {
+			group.POST("/interactions", handlers.Gemini.Interactions)
+			group.GET("/interactions/:id", handlers.Gemini.GetInteraction)
+			group.DELETE("/interactions/:id", handlers.Gemini.DeleteInteraction)
 			group.POST("/models/*action", handlers.Gemini.GenerateContent)
 			group.GET("/models", handlers.Gemini.ListModels)
 		}
 
 		geminiGroup := server.Group("/gemini/:gemini-api-version",
-			middleware.WithTimeout(server.Config.LLMRequestTimeout),
+			middleware.WithLLMTimeout(server.Config.LLMRequestTimeout, server.Config.LLMStreamRequestTimeout),
+			middleware.WithStreamIdleTimeout(server.Config.LLMStreamIdleTimeout),
 			middleware.WithIPBlocklist(services.SystemService),
 			middleware.WithGeminiKeyAuth(services.AuthService),
+			serverPluginMiddleware,
 			middleware.WithSource(request.SourceAPI),
 			middleware.WithThread(server.Config.Trace, services.ThreadService),
 			middleware.WithTrace(server.Config.Trace, services.TraceService),
@@ -313,9 +349,11 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 
 		// Alias for Gemini API
 		geminiAliasGroup := server.Group("/v1beta",
-			middleware.WithTimeout(server.Config.LLMRequestTimeout),
+			middleware.WithLLMTimeout(server.Config.LLMRequestTimeout, server.Config.LLMStreamRequestTimeout),
+			middleware.WithStreamIdleTimeout(server.Config.LLMStreamIdleTimeout),
 			middleware.WithIPBlocklist(services.SystemService),
 			middleware.WithGeminiKeyAuth(services.AuthService),
+			serverPluginMiddleware,
 			middleware.WithSource(request.SourceAPI),
 			middleware.WithThread(server.Config.Trace, services.ThreadService),
 			middleware.WithTrace(server.Config.Trace, services.TraceService),
@@ -327,6 +365,14 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 
 // registerPluginUIRoutes serves token-scoped plugin UI files without a user JWT.
 // A nil manager does not panic here; the handler answers 503.
+// registerRealtimeRoutes exposes a prefixed native path for SDKs that append
+// the standard Realtime suffix to a configurable Base URL.
+func registerRealtimeRoutes(group *gin.RouterGroup, handlers *api.RealtimeHandlers, config realtime.Config) {
+	group.GET("/v1/realtime", handlers.Handler(config, false))
+	group.GET("/v1/realtime/translations", handlers.TranslationHandler(config))
+	group.GET("/qwen/v1/realtime", handlers.Handler(config, true))
+}
+
 func registerPluginUIRoutes(group *gin.RouterGroup, manager *plugin.Manager, system *biz.SystemService) {
 	handler := func(c *gin.Context) {
 		request := plugin.PluginUIRequest{

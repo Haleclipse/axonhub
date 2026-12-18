@@ -4,13 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react';
 import { z } from 'zod';
 import { useFieldArray, useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
+import { RESPONSE_TIMEOUT_MAX_SECONDS } from '@/config/retry-policy';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { X, RefreshCw, Search, ChevronLeft, ChevronRight, PanelLeft, Plus, Trash2, Eye, EyeOff, Copy, Play, Info, Ban } from 'lucide-react';
+import { X, RefreshCw, Search, ChevronLeft, ChevronRight, PanelLeft, Plus, Trash2, Eye, EyeOff, Copy, Play, Info, Ban, Upload } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
-import { RESPONSE_TIMEOUT_MAX_SECONDS } from '@/config/retry-policy';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { useHorizontalScroll } from '@/hooks/use-horizontal-scroll';
+import { usePermissions } from '@/hooks/usePermissions';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -21,13 +22,13 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { TagsAutocompleteInput } from '@/components/ui/tags-autocomplete-input';
 import { Textarea } from '@/components/ui/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { AutoComplete } from '@/components/auto-complete';
 import { ConfirmDialog } from '@/components/confirm-dialog';
-import { ApiKeyStrategyFields, type APIKeyStrategyValue } from './channel-api-key-strategy';
 import { SelectDropdown } from '@/components/select-dropdown';
 import {
   usePassThroughSettings,
@@ -37,8 +38,9 @@ import {
   useSaveProxyPreset,
   useUserAgentPassThroughSettings,
 } from '@/features/system/data/system';
-import { usePermissions } from '@/hooks/usePermissions';
-import { ANTIGRAVITY_BASE_URL_DAILY, ANTIGRAVITY_BASE_URLS, antigravityOAuthExchange, antigravityOAuthStart } from '../data/antigravity';
+import { isSuggestedModel } from '../../models/data/model-suggestions';
+import { ANTIGRAVITY_BASE_URLS, antigravityOAuthExchange, antigravityOAuthStart } from '../data/antigravity';
+import { filterChannelModelGroups, groupChannelModelEntries } from '../data/channel-model-aliases';
 import {
   useCreateChannel,
   useDuplicateChannel,
@@ -50,11 +52,19 @@ import {
   useDisableChannelAPIKey,
   useEnableChannelAPIKey,
   useSyncChannelModels,
+  type CodexCatalogSkippedReason,
+  type CodexCatalogVersion,
+  type ModelCatalogFallbackReason,
 } from '../data/channels';
-import { isSuggestedModel } from '../../models/data/model-suggestions';
 import { claudecodeOAuthExchange, claudecodeOAuthStart } from '../data/claudecode';
+import {
+  VERTEX_DEFAULT_REGION,
+  getVertexServiceAccountIdentity,
+  parseVertexServiceAccountJSON,
+  toVertexServiceAccountInputs,
+  vertexServiceAccountParseErrorMessage,
+} from '../data/vertex-service-account';
 import { codexDecodeAuthJSON, codexOAuthExchange, codexOAuthStart } from '../data/codex';
-import { xaiDecodeSSO, xaiOAuthExchange, xaiOAuthStart } from '../data/xai';
 import {
   getDefaultBaseURL,
   getDefaultModels,
@@ -80,16 +90,28 @@ import {
   toHttpBaseURL,
   translateLegacyCodexModelProtocols,
 } from '../data/protocol-options';
-import { Channel, ChannelType, ApiFormat, ChannelSettings, ChannelQuotaRoutingMode, RetryableErrorPattern, createChannelInputSchema, updateChannelInputSchema } from '../data/schema';
+import {
+  Channel,
+  ChannelType,
+  ApiFormat,
+  ChannelSettings,
+  ChannelQuotaRoutingMode,
+  RetryableErrorPattern,
+  ModelPrice,
+  createChannelInputSchema,
+  updateChannelInputSchema,
+} from '../data/schema';
+import { useChannelModelPreview } from '../data/use-channel-model-preview';
+import { xaiDecodeSSO, xaiOAuthExchange, xaiOAuthStart } from '../data/xai';
 import { ProxyConfig, useOAuthFlow } from '../hooks/use-oauth-flow';
 import { mergeChannelSettingsForUpdate } from '../utils/merge';
 import { isValidModelPattern, matchesModelPattern } from '../utils/pattern';
+import { ApiKeyStrategyFields, type APIKeyStrategyValue } from './channel-api-key-strategy';
+import { ChannelModelAliases } from './channel-model-preview';
 import { ProxyType } from './channels-proxy-dialog';
 import { CopilotDeviceFlow } from './copilot-device-flow';
 import { ManualModelBadge } from './manual-model-badge';
-import { ChannelModelAliases } from './channel-model-preview';
-import { filterChannelModelGroups, groupChannelModelEntries } from '../data/channel-model-aliases';
-import { useChannelModelPreview } from '../data/use-channel-model-preview';
+import { getChannelBaseURLInputValue, getModelFetchBaseURL, getRealtimeClientEventsPerSecondInputValue, getRealtimeHandshakeTimeoutInputValue, getRealtimeQuickModels, isRealtimeProtocol, isRealtimeQuickModel, realtimeForSelection, withoutRealtimeModelProtocols } from '../data/channel-realtime';
 
 interface Props {
   currentRow?: Channel;
@@ -273,12 +295,16 @@ function getResponsesTransportFromChannel(channel?: Pick<Channel, 'type' | 'base
 // the backend contract so project/region stay attached to their key.
 type VertexAPIKeyCredential = NonNullable<NonNullable<Channel['credentials']>['vertexApiKeys']>[number];
 
-function isVertexChannelType(channelType: ChannelType | undefined): boolean {
-  return channelType === 'gemini_vertex';
-}
-
 function emptyVertexAPIKey(): VertexAPIKeyCredential {
   return { projectID: '', apiKey: '', region: 'global' };
+}
+
+// Service account credentials are the second Vertex credential type: they keep the
+// same project/region binding, plus the JSON body the backend exchanges for a token.
+type VertexServiceAccountCredential = NonNullable<NonNullable<Channel['credentials']>['vertexServiceAccounts']>[number];
+
+function emptyVertexServiceAccount(): VertexServiceAccountCredential {
+  return { projectID: '', region: VERTEX_DEFAULT_REGION, jsonData: '' };
 }
 
 function getResponsesWebSocketBaseURL(channelType: ChannelType): string | undefined {
@@ -309,18 +335,25 @@ const FetchedModelItem = memo(
     model,
     isAdded,
     isSelected,
+    disabled,
     onToggle,
     addedLabel,
     willRemoveLabel,
+    pricingSummary,
+    noPricingLabel,
   }: {
     model: string;
     isAdded: boolean;
     isSelected: boolean;
+    disabled: boolean;
     onToggle: () => void;
     addedLabel: string;
     willRemoveLabel: string;
+    pricingSummary: string | null;
+    noPricingLabel: string;
   }) => (
     <div
+      data-testid='catalog-model-row'
       className={`flex items-center gap-2 rounded-md p-2 text-sm transition-colors ${
         isAdded && !isSelected
           ? 'bg-muted/50 text-muted-foreground'
@@ -329,15 +362,17 @@ const FetchedModelItem = memo(
             : 'hover:bg-accent cursor-pointer'
       }`}
     >
-      <Checkbox checked={isSelected} onCheckedChange={onToggle} />
+      <Checkbox checked={isSelected} disabled={disabled} onCheckedChange={onToggle} />
       <Tooltip>
         <TooltipTrigger asChild>
-          <span className='flex-1 cursor-pointer truncate' onClick={onToggle}>
-            {model}
+          <span className={`flex min-w-0 flex-1 flex-col ${disabled ? '' : 'cursor-pointer'}`} onClick={disabled ? undefined : onToggle}>
+            <span data-testid='catalog-model-id' className='truncate'>{model}</span>
+            <span className='text-muted-foreground block truncate text-xs'>{pricingSummary ?? noPricingLabel}</span>
           </span>
         </TooltipTrigger>
         <TooltipContent>
           <p className='max-w-xs break-all'>{model}</p>
+          <p className='max-w-xl text-xs break-words'>{pricingSummary ?? noPricingLabel}</p>
         </TooltipContent>
       </Tooltip>
       {isAdded && !isSelected && (
@@ -407,10 +442,16 @@ function isOfficialCodexChannel(channel: { credentials?: { apiKey?: string | nul
   }
 }
 
-function isOfficialClaudeCodeChannel(channel: { credentials?: { apiKey?: string | null } | null; baseURL: string }): boolean {
-  const apiKey = channel.credentials?.apiKey || '';
-  const defaultURL = getDefaultBaseURL('claudecode');
-  return apiKey.includes('sk-ant-oat') || apiKey.includes('sk-ant-api03') || channel.baseURL === defaultURL;
+function isClaudeCodeOAuthCredential(raw: string): boolean {
+  const key = raw.trim();
+  return key.startsWith('{') || key.startsWith('sk-ant-oat');
+}
+
+function isOfficialClaudeCodeChannel(channel: Pick<Channel, 'baseURL' | 'credentials'>): boolean {
+  const { apiKey, apiKeys, isOAuth } = channel.credentials ?? {};
+  if (isOAuth || isClaudeCodeOAuthCredential(apiKey || '') || apiKeys?.some(isClaudeCodeOAuthCredential)) return true;
+  if (apiKey || apiKeys?.some((key) => key.trim())) return false;
+  return channel.baseURL === getDefaultBaseURL('claudecode');
 }
 
 function extractCodexAuthJSONText(apiKey: string | undefined): string | undefined {
@@ -464,22 +505,22 @@ function parseOauthToken(oauthApiKey: string): string {
   return oauthApiKey;
 }
 
-// A third-party Codex channel authenticates with a plain API key only. An OAuth
+// Third-party Codex and Claude Code channels use plain API keys. An OAuth
 // or auth.json row that is copied/edited into third-party mode still carries its
 // old JSON in `credentials.apiKey`; the backend replaces credentials wholesale,
 // so the inherited value must be dropped before submit or it silently revives.
-function getCodexThirdPartySubmitCredentials<T extends { apiKey?: string | null; apiKeys?: string[] | null }>(
+function getThirdPartySubmitCredentials<T extends { apiKey?: string | null; apiKeys?: string[] | null }>(
   credentials: T,
   channel: { type?: ChannelType | null; authMode: string }
 ): T {
-  if (channel.type !== 'codex' || channel.authMode !== 'third-party') return credentials;
+  if (channel.authMode !== 'third-party' || (channel.type !== 'codex' && channel.type !== 'claudecode')) return credentials;
+  if (channel.type === 'claudecode' && !credentials.apiKeys?.length && !isClaudeCodeOAuthCredential(credentials.apiKey || '')) return credentials;
 
   const { apiKey: _inheritedOAuthCredentials, ...thirdPartyCredentials } = credentials;
   return thirdPartyCredentials as T;
 }
 
-// Model fetch mirrors submit: third-party Codex uses only the plain key, every
-// other provider keeps preferring an OAuth credential when one is present.
+// An unsaved change of authentication mode must use that mode’s credential.
 function getFetchModelsApiKey(input: {
   type?: string | null;
   authMode: string;
@@ -489,6 +530,13 @@ function getFetchModelsApiKey(input: {
   const plainApiKey = (input.apiKeys || []).find((key) => (key || '').trim().length > 0)?.trim() || '';
   const oauthApiKey = input.oauthApiKey || '';
 
+  if (input.type === 'claudecode') {
+    if (input.authMode === 'official') {
+      return isClaudeCodeOAuthCredential(oauthApiKey) ? oauthApiKey : (input.apiKeys || []).find((key) => key && isClaudeCodeOAuthCredential(key)) || '';
+    }
+    // Older API-key channels stored a single plain key in apiKey.
+    return plainApiKey || (isClaudeCodeOAuthCredential(oauthApiKey) ? '' : oauthApiKey);
+  }
   if (input.type === 'codex' && input.authMode === 'third-party') {
     return plainApiKey;
   }
@@ -503,12 +551,21 @@ function getFetchModelsApiKey(input: {
 
 // Third-party Codex rejects an empty or OAuth-shaped credential so a save can
 // never persist a channel that still authenticates with the inherited JSON.
-function getCodexThirdPartyCredentialError(channel: {
+function getThirdPartyCredentialError(channel: {
   type?: string | null;
   authMode: string;
+  oauthApiKey?: string | null;
   apiKeys?: (string | null | undefined)[] | null;
 }): string | undefined {
-  if (channel.type !== 'codex' || channel.authMode !== 'third-party') return undefined;
+  if (channel.authMode !== 'third-party') return undefined;
+  if (channel.type === 'claudecode') {
+    const key = getFetchModelsApiKey(channel);
+    if (!key || channel.apiKeys?.some((key) => key && isClaudeCodeOAuthCredential(key))) {
+      return 'channels.dialogs.oauth.errors.thirdPartyPlainKeyRequired';
+    }
+    return undefined;
+  }
+  if (channel.type !== 'codex') return undefined;
 
   const apiKeys = (channel.apiKeys || []).map((key) => (key || '').trim()).filter((key) => key.length > 0);
   if (apiKeys.length === 0) {
@@ -553,6 +610,15 @@ export function ChannelsActionDialog({
   const [newModel, setNewModel] = useState('');
   const [selectedDefaultModels, setSelectedDefaultModels] = useState<string[]>([]);
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<{
+    provider: 'codex' | 'claudecode';
+    version: CodexCatalogVersion | null;
+    fallback: boolean;
+    skippedReason: CodexCatalogSkippedReason | null;
+    fallbackReason: ModelCatalogFallbackReason | null;
+  }>();
+  const catalogGeneration = useRef(0);
+  const [fetchedModelPrices, setFetchedModelPrices] = useState<Record<string, ModelPrice>>({});
   const [useFetchedModels, setUseFetchedModels] = useState(false);
   const providerRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const providerListRef = useRef<HTMLDivElement | null>(null);
@@ -643,9 +709,7 @@ export function ChannelsActionDialog({
         value: t(passThroughSettings.enabled ? 'channels.dialogs.bodyPassThrough.enabled' : 'channels.dialogs.bodyPassThrough.disabled'),
       })
     : t('channels.dialogs.bodyPassThrough.inherit');
-  const [apiKeyStrategy, setApiKeyStrategy] = useState<APIKeyStrategyValue>(
-    () => initialRow?.settings?.apiKeyStrategy ?? 'sticky'
-  );
+  const [apiKeyStrategy, setApiKeyStrategy] = useState<APIKeyStrategyValue>(() => initialRow?.settings?.apiKeyStrategy ?? 'sticky');
   const [apiKeyRoundRobinSwitchAfter, setApiKeyRoundRobinSwitchAfter] = useState<number>(
     () => initialRow?.settings?.apiKeyRoundRobinSwitchAfter ?? 1
   );
@@ -740,14 +804,19 @@ export function ChannelsActionDialog({
       return getInitialApiFormatForChannel(
         initialRow.type,
         CHANNEL_CONFIGS[initialRow.type as ChannelType]?.apiFormat || OPENAI_CHAT_COMPLETIONS,
-        initialRow.settings?.modelProtocols
+        initialRow.settings?.modelProtocols,
+        initialRow.settings?.realtime
       );
     }
     return OPENAI_CHAT_COMPLETIONS;
   });
+  const [realtimeHost, setRealtimeHost] = useState(initialRow?.settings?.realtime?.baseURL || undefined);
+  const [realtimeTimeout, setRealtimeTimeout] = useState(getRealtimeHandshakeTimeoutInputValue(initialRow?.settings?.realtime?.handshakeTimeoutMs));
+  const [realtimeClientEventsPerSecond, setRealtimeClientEventsPerSecond] = useState(getRealtimeClientEventsPerSecondInputValue(initialRow?.settings?.realtime?.clientEventsPerSecond));
   const [responsesTransport, setResponsesTransport] = useState<ResponsesTransport>(() => getResponsesTransportFromChannel(initialRow));
   const initialCodexResponses = useMemo(() => getCodexResponsesWebSocketState(initialRow), [initialRow]);
   const [codexResponsesWebSocket, setCodexResponsesWebSocket] = useState(initialCodexResponses.enabled);
+  const [preferResponsesWebSocket, setPreferResponsesWebSocket] = useState<boolean>();
   const [useGeminiVertex, setUseGeminiVertex] = useState(() => {
     if (initialRow) {
       return initialRow.type === 'gemini_vertex';
@@ -775,10 +844,14 @@ export function ChannelsActionDialog({
     const apiFormat = getInitialApiFormatForChannel(
       initialRow.type,
       CHANNEL_CONFIGS[initialRow.type as ChannelType]?.apiFormat || OPENAI_CHAT_COMPLETIONS,
-      initialRow.settings?.modelProtocols
+      initialRow.settings?.modelProtocols,
+      initialRow.settings?.realtime
     );
     setSelectedApiFormat(apiFormat);
     setResponsesTransport(getResponsesTransportFromChannel(initialRow));
+    setRealtimeHost(initialRow.settings?.realtime?.baseURL || undefined);
+    setRealtimeTimeout(getRealtimeHandshakeTimeoutInputValue(initialRow.settings?.realtime?.handshakeTimeoutMs));
+    setRealtimeClientEventsPerSecond(getRealtimeClientEventsPerSecondInputValue(initialRow.settings?.realtime?.clientEventsPerSecond));
     setCodexResponsesWebSocket(getCodexResponsesWebSocketState(initialRow).enabled);
     setUseGeminiVertex(initialRow.type === 'gemini_vertex');
     setUseAnthropicAws(initialRow.type === 'anthropic_aws');
@@ -800,9 +873,19 @@ export function ChannelsActionDialog({
       setCodexAuthJSONText('');
       codexThirdPartyBaseURLRef.current = '';
       setCodexResponsesWebSocket(initialCodexResponses.enabled);
+      setPreferResponsesWebSocket(undefined);
       setXaiSSOToken('');
     }
   }, [open, resetCodexOAuth, resetClaudecodeOAuth, resetAntigravityOAuth, resetXaiOAuth, initialCodexResponses.enabled]);
+
+  const resetFetchedCatalog = useCallback(() => {
+    setFetchedModels([]);
+    setFetchedModelPrices({});
+    setModelCatalog(undefined);
+    setUseFetchedModels(false);
+    setShowFetchedModelsPanel(false);
+    setSelectedFetchedModels([]);
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -816,19 +899,16 @@ export function ChannelsActionDialog({
       setConfirmRemoveKey(null);
       setConfirmDisableKey(null);
       setPatternError(null);
-      setFetchedModels([]);
-      setUseFetchedModels(false);
-      setShowFetchedModelsPanel(false);
+      resetFetchedCatalog();
       setShowSupportedModelsPanel(false);
       setSelectedDefaultModels([]);
       setFetchedModelsSearch('');
       setSupportedModelsSearch('');
-      setSelectedFetchedModels([]);
       setShowNotAddedModelsOnly(false);
       setApplyPatternFilter(false);
       setSupportedModelsExpanded(false);
     }
-  }, [open]);
+  }, [open, resetFetchedCatalog]);
 
   useEffect(() => {
     if (!open) return;
@@ -838,8 +918,7 @@ export function ChannelsActionDialog({
       const container = providerListRef.current;
       if (target && container) {
         const isHorizontal =
-          (window.getComputedStyle(container).overflowX === 'auto' ||
-            window.getComputedStyle(container).overflowX === 'scroll') &&
+          (window.getComputedStyle(container).overflowX === 'auto' || window.getComputedStyle(container).overflowX === 'scroll') &&
           container.scrollWidth > container.clientWidth;
         if (isHorizontal) {
           const targetCenter = target.offsetLeft + target.clientWidth / 2;
@@ -965,6 +1044,8 @@ export function ChannelsActionDialog({
               apiKey: currentRow.credentials?.apiKey || undefined,
               apiKeys: currentRow.credentials?.apiKeys || [],
               vertexApiKeys: currentRow.type === 'gemini_vertex' ? (currentRow.credentials?.vertexApiKeys ?? undefined) : [],
+              vertexServiceAccounts:
+                currentRow.type === 'gemini_vertex' ? (currentRow.credentials?.vertexServiceAccounts ?? undefined) : [],
               managementApiKey: currentRow.credentials?.managementApiKey || undefined,
               gcp: {
                 region: currentRow.credentials?.gcp?.region || '',
@@ -992,6 +1073,10 @@ export function ChannelsActionDialog({
                 apiKey: duplicateFromRow.credentials?.apiKey || undefined,
                 apiKeys: duplicateFromRow.credentials?.apiKeys || [],
                 vertexApiKeys: duplicateFromRow.type === 'gemini_vertex' ? (duplicateFromRow.credentials?.vertexApiKeys ?? undefined) : [],
+                vertexServiceAccounts:
+                  duplicateFromRow.type === 'gemini_vertex'
+                    ? (duplicateFromRow.credentials?.vertexServiceAccounts ?? undefined)
+                    : [],
                 managementApiKey: duplicateFromRow.credentials?.managementApiKey || undefined,
                 gcp: {
                   region: duplicateFromRow.credentials?.gcp?.region || '',
@@ -1007,7 +1092,8 @@ export function ChannelsActionDialog({
               policies: { stream: 'unlimited' },
               credentials: {
                 apiKeys: [],
-                vertexApiKeys: isVertexChannelType(derivedChannelType) ? [emptyVertexAPIKey()] : [],
+                vertexApiKeys: [],
+                vertexServiceAccounts: [],
                 managementApiKey: undefined,
                 gcp: {
                   region: '',
@@ -1024,17 +1110,47 @@ export function ChannelsActionDialog({
   });
   const { dirtyFields } = form.formState;
   const hasFormChanges = Object.keys(dirtyFields).length > 0;
+  const keepSavedClaudeOAuth =
+    isEdit &&
+    currentRow?.type === 'claudecode' &&
+    authMode === 'official' &&
+    isOfficialClaudeCodeChannel(currentRow) &&
+    !dirtyFields.credentials?.apiKey;
 
   // These controls live outside react-hook-form, but navigating away must still
   // warn before discarding their edits.
   const localSettingsSnapshot = JSON.stringify({
-    supportedModels, manualModels, proxyType, proxyUrl, proxyUsername, proxyPassword,
-    passThroughUserAgent, passThroughBody, quotaRoutingMode, retryableStatusCodesText,
-    retryableErrorPatternsText, maxSingleChannelRetriesText, responseTimeoutMode,
-    streamFirstEventTimeoutText, nonStreamResponseTimeoutText, apiKeyStrategy,
-    apiKeyRoundRobinSwitchAfter, authMode, codexAuthJSONText, xaiSSOToken,
-    selectedProvider, selectedApiFormat, responsesTransport, codexResponsesWebSocket,
-    useGeminiVertex, useAnthropicAws, useKimiCoding,
+    supportedModels,
+    manualModels,
+    proxyType,
+    proxyUrl,
+    proxyUsername,
+    proxyPassword,
+    passThroughUserAgent,
+    passThroughBody,
+    quotaRoutingMode,
+    retryableStatusCodesText,
+    retryableErrorPatternsText,
+    maxSingleChannelRetriesText,
+    responseTimeoutMode,
+    streamFirstEventTimeoutText,
+    nonStreamResponseTimeoutText,
+    apiKeyStrategy,
+    apiKeyRoundRobinSwitchAfter,
+    authMode,
+    codexAuthJSONText,
+    xaiSSOToken,
+    selectedProvider,
+    selectedApiFormat,
+    realtimeHost,
+    realtimeTimeout,
+    realtimeClientEventsPerSecond,
+    responsesTransport,
+    codexResponsesWebSocket,
+    preferResponsesWebSocket,
+    useGeminiVertex,
+    useAnthropicAws,
+    useKimiCoding,
   });
   const initialLocalSettings = useRef(localSettingsSnapshot);
   useEffect(() => {
@@ -1042,6 +1158,21 @@ export function ChannelsActionDialog({
   }, [open, localSettingsSnapshot]);
 
   const vertexApiKeyFields = useFieldArray({ control: form.control, name: 'credentials.vertexApiKeys' });
+  const vertexServiceAccountFields = useFieldArray({ control: form.control, name: 'credentials.vertexServiceAccounts' });
+  const vertexServiceAccountRowsRef = useRef(vertexServiceAccountFields.fields);
+  const vertexJSONReads = useRef(new Map<string, symbol>());
+  useEffect(() => {
+    vertexServiceAccountRowsRef.current = vertexServiceAccountFields.fields;
+  }, [vertexServiceAccountFields.fields]);
+  useEffect(() => {
+    if (!open) {
+      vertexJSONReads.current.clear();
+      setRevealedServiceAccountIds(new Set());
+    }
+  }, [open]);
+  // A saved service account JSON holds a private key, so it stays collapsed until the
+  // operator explicitly reopens it; new and blank rows start revealed.
+  const [revealedServiceAccountIds, setRevealedServiceAccountIds] = useState<Set<string>>(new Set());
   const apiKeys = form.watch('credentials.apiKeys');
   const apiKeysCount = useMemo(() => (apiKeys || []).filter((k) => k.trim().length > 0).length, [apiKeys]);
   const isSubmitting = createChannel.isPending || duplicateChannel.isPending || updateChannelSettings.isPending;
@@ -1135,6 +1266,20 @@ export function ChannelsActionDialog({
   }, [selectedType, derivedChannelType, selectedApiFormat, responsesTransport, t]);
 
   const watchedBaseURL = form.watch('baseURL');
+  const claudeCredential = isClaudeCodeType
+    ? getFetchModelsApiKey({
+        type: activeChannelType,
+        authMode,
+        oauthApiKey: form.watch('credentials.apiKey'),
+        apiKeys: form.watch('credentials.apiKeys'),
+      })
+    : undefined;
+  useEffect(() => {
+    resetFetchedCatalog();
+    return () => {
+      catalogGeneration.current++;
+    };
+  }, [activeChannelType, authMode, claudeCredential, watchedBaseURL, currentRow?.id, open, resetFetchedCatalog]);
   const codexResponsesWebSocketURL =
     isCodexType && codexResponsesWebSocket ? getCodexResponsesWebSocketURL(watchedBaseURL, initialRow?.endpoints) : undefined;
 
@@ -1144,6 +1289,9 @@ export function ChannelsActionDialog({
       if (isOAuthChannel) return;
       if (isEdit && alwaysOAuthProviderKeys.includes(provider)) return;
       setSelectedProvider(provider);
+      setRealtimeHost(undefined);
+      setRealtimeTimeout(getRealtimeHandshakeTimeoutInputValue(undefined));
+      setRealtimeClientEventsPerSecond(getRealtimeClientEventsPerSecondInputValue(undefined));
       setAuthMode(isEdit && ['codex', 'claudecode'].includes(provider) ? 'third-party' : 'official');
 
       if (provider !== 'gemini') {
@@ -1296,12 +1444,6 @@ export function ChannelsActionDialog({
         const newChannelType = checked ? 'gemini_vertex' : 'gemini';
         form.setValue('type', newChannelType);
 
-        // Switching into Vertex mode needs a row to edit: an empty list would
-        // reject the submit with no visible field to fill in.
-        if (checked && !(form.getValues('credentials.vertexApiKeys') ?? []).length) {
-          form.setValue('credentials.vertexApiKeys', [emptyVertexAPIKey()]);
-        }
-
         if (!isEdit) {
           const baseURLFieldState = form.getFieldState('baseURL', form.formState);
           if (!baseURLFieldState.isDirty && !isDuplicate) {
@@ -1425,6 +1567,19 @@ export function ChannelsActionDialog({
   const watchedDefaultTestModel = form.watch('defaultTestModel');
   useEffect(() => {
     if (supportedModels.length === 0) return;
+    const realtimeModels = getRealtimeQuickModels(selectedApiFormat);
+    const realtimeTestModel = realtimeModels && supportedModels.find((model) => realtimeModels.includes(model));
+    if (realtimeModels && realtimeTestModel && (!watchedDefaultTestModel || !realtimeModels.includes(watchedDefaultTestModel) || !supportedModels.includes(watchedDefaultTestModel))) {
+      form.setValue('defaultTestModel', realtimeTestModel);
+      return;
+    }
+    if (!realtimeModels && watchedDefaultTestModel && isRealtimeQuickModel(watchedDefaultTestModel)) {
+      const ordinaryTestModel = supportedModels.find((model) => !isRealtimeQuickModel(model));
+      if (ordinaryTestModel) {
+        form.setValue('defaultTestModel', ordinaryTestModel);
+        return;
+      }
+    }
     if (!isEdit && !isDuplicate) {
       if (!watchedDefaultTestModel || !supportedModels.includes(watchedDefaultTestModel)) {
         form.setValue('defaultTestModel', supportedModels[0]);
@@ -1434,7 +1589,7 @@ export function ChannelsActionDialog({
     if (watchedDefaultTestModel && !supportedModels.includes(watchedDefaultTestModel)) {
       form.setValue('defaultTestModel', supportedModels[0]);
     }
-  }, [supportedModels, watchedDefaultTestModel, isEdit, isDuplicate, form]);
+  }, [supportedModels, watchedDefaultTestModel, selectedApiFormat, isEdit, isDuplicate, form]);
 
   const renderOAuthSection = useCallback(
     (oauth: ReturnType<typeof useOAuthFlow>, description: string) => (
@@ -1536,9 +1691,7 @@ export function ChannelsActionDialog({
 
     try {
       if (values.credentials?.apiKeys) {
-        values.credentials.apiKeys = [
-          ...new Set(values.credentials.apiKeys.map((key) => key.trim()).filter((key) => key.length > 0)),
-        ];
+        values.credentials.apiKeys = [...new Set(values.credentials.apiKeys.map((key) => key.trim()).filter((key) => key.length > 0))];
       }
 
       const retryableStatusCodes = parseRetryableStatusCodesInput(retryableStatusCodesText);
@@ -1578,6 +1731,17 @@ export function ChannelsActionDialog({
             }
           : null;
 
+      const currentRealtime = values.settings?.realtime;
+      const realtimeChannelType = values.type ?? derivedChannelType;
+      const matchingRealtime = (realtimeChannelType === 'openai' && currentRealtime?.protocol === 'openai/realtime-ws') || (realtimeChannelType === 'bailian' && currentRealtime?.protocol === 'qwen/realtime-ws') ? currentRealtime : undefined;
+      let realtime: ChannelSettings['realtime'];
+      try {
+        realtime = realtimeForSelection(selectedApiFormat, matchingRealtime, getChannelBaseURLInputValue(selectedApiFormat, values.baseURL, realtimeHost), realtimeTimeout, realtimeClientEventsPerSecond) ?? null;
+      } catch (error) {
+        toast.error(t(error instanceof Error ? error.message : 'channels.realtime.invalidHost'));
+        return;
+      }
+
       const valuesForSubmit = isEdit
         ? values
         : {
@@ -1587,37 +1751,41 @@ export function ChannelsActionDialog({
 
       // Vertex credentials are project-bound triples and are the only credential for
       // that channel type: a leftover singular apiKey would still be selected at
-      // runtime and would not resolve to a project/region pair. Ordinary channels keep
-      // their flat apiKeys and never carry the Vertex field.
+      // runtime and would not resolve to a project/region pair. Both Vertex lists are
+      // submitted together so editing an API key never drops the service accounts.
+      // Ordinary channels keep their flat apiKeys and never carry the Vertex fields.
       const submittedCredentials = valuesForSubmit.credentials;
       const vertexApiKeys = submittedCredentials?.vertexApiKeys;
+      const vertexServiceAccounts = submittedCredentials?.vertexServiceAccounts;
       const credentials =
         valuesForSubmit.type === 'gemini_vertex'
-          ? vertexApiKeys?.length
-            ? {
-                ...submittedCredentials,
-                apiKey: undefined,
-                apiKeys: undefined,
-                vertexApiKeys: vertexApiKeys.map((credential) => ({
+          ? {
+              ...submittedCredentials,
+              apiKey: undefined,
+              apiKeys: undefined,
+              vertexApiKeys: vertexApiKeys
+                ?.filter((credential) => credential.apiKey.trim().length > 0 || credential.projectID.trim().length > 0)
+                .map((credential) => ({
                   projectID: credential.projectID.trim(),
                   apiKey: credential.apiKey.trim(),
                   region: credential.region.trim() || 'global',
                 })),
-              }
-            : { ...submittedCredentials, vertexApiKeys: undefined }
-          : { ...submittedCredentials, vertexApiKeys: undefined };
+              vertexServiceAccounts: toVertexServiceAccountInputs(vertexServiceAccounts),
+            }
+          : { ...submittedCredentials, vertexApiKeys: undefined, vertexServiceAccounts: undefined };
 
       // A third-party Codex channel authenticates with a plain API key: reject an
       // empty or inherited OAuth-shaped credential instead of saving it.
-      const codexThirdPartyCredentialError = getCodexThirdPartyCredentialError({
+      const thirdPartyCredentialError = getThirdPartyCredentialError({
         type: values.type || derivedChannelType,
         authMode,
+        oauthApiKey: values.credentials?.apiKey,
         apiKeys: values.credentials?.apiKeys,
       });
-      if (codexThirdPartyCredentialError) {
+      if (thirdPartyCredentialError) {
         form.setError('credentials.apiKeys', {
           type: 'manual',
-          message: t(codexThirdPartyCredentialError),
+          message: t(thirdPartyCredentialError),
         });
         return;
       }
@@ -1627,10 +1795,10 @@ export function ChannelsActionDialog({
         supportedModels,
         manualModels,
         credentials: credentials
-          ? getCodexThirdPartySubmitCredentials(credentials, {
-               type: valuesForSubmit.type,
-               authMode,
-             })
+          ? getThirdPartySubmitCredentials(credentials, {
+              type: valuesForSubmit.type,
+              authMode,
+            })
           : credentials,
       };
       // The Command Code / Ollama quota cookie is a browser-session credential
@@ -1638,22 +1806,14 @@ export function ChannelsActionDialog({
       // duplicate/type-switch flow attach it to an unrelated channel type.
       // Clearing it explicitly sends providerQuota: null so the backend
       // removes the stored cookie.
-      const isCommandCodeSubmit =
-        valuesForSubmit.type === 'commandcode' || valuesForSubmit.type === 'commandcode_anthropic';
-      const commandCodeAuthCookie = isCommandCodeSubmit
-        ? values.settings?.providerQuota?.commandCode?.authCookie?.trim()
-        : undefined;
-      const isOllamaSubmit =
-        valuesForSubmit.type === 'ollama' || valuesForSubmit.type === 'ollama_anthropic';
-      const ollamaAuthCookie = isOllamaSubmit
-        ? values.settings?.providerQuota?.ollama?.authCookie?.trim()
-        : undefined;
+      const isCommandCodeSubmit = valuesForSubmit.type === 'commandcode' || valuesForSubmit.type === 'commandcode_anthropic';
+      const commandCodeAuthCookie = isCommandCodeSubmit ? values.settings?.providerQuota?.commandCode?.authCookie?.trim() : undefined;
+      const isOllamaSubmit = valuesForSubmit.type === 'ollama' || valuesForSubmit.type === 'ollama_anthropic';
+      const ollamaAuthCookie = isOllamaSubmit ? values.settings?.providerQuota?.ollama?.authCookie?.trim() : undefined;
       const settingsForSubmit = values.settings
         ? {
             ...values.settings,
-            ...((isCommandCodeSubmit && commandCodeAuthCookie) || (isOllamaSubmit && ollamaAuthCookie)
-              ? {}
-              : { providerQuota: null }),
+            ...((isCommandCodeSubmit && commandCodeAuthCookie) || (isOllamaSubmit && ollamaAuthCookie) ? {} : { providerQuota: null }),
           }
         : undefined;
 
@@ -1685,6 +1845,7 @@ export function ChannelsActionDialog({
       if (isCodexType) {
         dataWithModels.endpoints = buildCodexResponsesEndpoints(initialRow?.endpoints, codexResponsesWebSocket);
       }
+      const webSocketPreferencePatch = isCodexType ? { preferResponsesWebSocket } : {};
       const codexModelProtocols =
         isCodexType && initialRow ? translateLegacyCodexModelProtocols(initialRow, initialRow.settings?.modelProtocols) : undefined;
 
@@ -1694,6 +1855,7 @@ export function ChannelsActionDialog({
           selectedApiFormat === 'zenmux/video' ||
           existingModelProtocols?.some((protocol) => protocol.apiFormats.includes('zenmux/video')) === true;
         const settingsPatch: Partial<ChannelSettings> = {
+          realtime,
           passThroughUserAgent,
           passThroughBody,
           retryableStatusCodes,
@@ -1701,9 +1863,7 @@ export function ChannelsActionDialog({
           maxSingleChannelRetries,
           apiKeyStrategy,
           apiKeyRoundRobinSwitchAfter:
-            apiKeyStrategy === 'round_robin' || apiKeyStrategy === 'round_robin_success'
-              ? apiKeyRoundRobinSwitchAfter
-              : null,
+            apiKeyStrategy === 'round_robin' || apiKeyStrategy === 'round_robin_success' ? apiKeyRoundRobinSwitchAfter : null,
 
           responseTimeout,
           // Cookie edits (including clearing the saved cookie) travel through
@@ -1715,7 +1875,9 @@ export function ChannelsActionDialog({
             ? { modelProtocols: getModelProtocolsForApiFormat(selectedApiFormat, supportedModels, existingModelProtocols) }
             : {}),
           ...(codexModelProtocols ? { modelProtocols: codexModelProtocols } : {}),
+          ...webSocketPreferencePatch,
         };
+        if (currentRealtime && !matchingRealtime) settingsPatch.modelProtocols = withoutRealtimeModelProtocols(settingsPatch.modelProtocols ?? existingModelProtocols);
 
         const updateInput = {
           ...dataWithModels,
@@ -1724,13 +1886,9 @@ export function ChannelsActionDialog({
         delete updateInput.settings;
 
         const finalChannelType = updateInput.type || currentRow.type;
-        const keepsManagementApiKey = [
-          'zenmux',
-          'zenmux_responses',
-          'zenmux_anthropic',
-          'zenmux_gemini',
-          'zenmux_video',
-        ].includes(finalChannelType);
+        const keepsManagementApiKey = ['zenmux', 'zenmux_responses', 'zenmux_anthropic', 'zenmux_gemini', 'zenmux_video'].includes(
+          finalChannelType
+        );
         if (!keepsManagementApiKey && updateInput.credentials) {
           delete updateInput.credentials.managementApiKey;
         }
@@ -1749,8 +1907,15 @@ export function ChannelsActionDialog({
           values.credentials.gcp.jsonData.trim() !== '';
         const hasVertexApiKeys =
           values.credentials?.vertexApiKeys && values.credentials.vertexApiKeys.some((binding) => binding.apiKey.trim() !== '');
+        const hasVertexServiceAccounts =
+          values.credentials?.vertexServiceAccounts &&
+          values.credentials.vertexServiceAccounts.some((account) => account.jsonData.trim() !== '');
 
-        if (!hasApiKey && !hasApiKeys && !hasManagementApiKey && !hasGcpCredentials && !hasVertexApiKeys) {
+        // A catalog preview can refresh the saved credentials while the form is open.
+        if (
+          keepSavedClaudeOAuth ||
+          (!hasApiKey && !hasApiKeys && !hasManagementApiKey && !hasGcpCredentials && !hasVertexApiKeys && !hasVertexServiceAccounts)
+        ) {
           delete updateInput.credentials;
         }
 
@@ -1771,6 +1936,7 @@ export function ChannelsActionDialog({
         };
 
         const nextSettings = mergeChannelSettingsForUpdate(settingsForSubmit, {
+          realtime,
           proxy: proxyConfig,
           passThroughUserAgent,
           passThroughBody,
@@ -1782,26 +1948,22 @@ export function ChannelsActionDialog({
           ...quotaRoutingModeSettingsPatch(quotaRoutingMode),
           apiKeyStrategy,
           apiKeyRoundRobinSwitchAfter:
-            apiKeyStrategy === 'round_robin' || apiKeyStrategy === 'round_robin_success'
-              ? apiKeyRoundRobinSwitchAfter
-              : null,
+            apiKeyStrategy === 'round_robin' || apiKeyStrategy === 'round_robin_success' ? apiKeyRoundRobinSwitchAfter : null,
           ...(selectedApiFormat === 'zenmux/video' ||
           settingsForSubmit?.modelProtocols?.some((protocol) => protocol.apiFormats.includes('zenmux/video'))
             ? {
-                modelProtocols: getModelProtocolsForApiFormat(
-                  selectedApiFormat,
-                  supportedModels,
-                  settingsForSubmit?.modelProtocols
-                ),
+                modelProtocols: getModelProtocolsForApiFormat(selectedApiFormat, supportedModels, settingsForSubmit?.modelProtocols),
               }
             : {}),
           ...(codexModelProtocols ? { modelProtocols: codexModelProtocols } : {}),
+          ...webSocketPreferencePatch,
         });
 
         const createInput = {
           ...(dataWithModels as z.infer<typeof createChannelInputSchema>),
           settings: nextSettings,
         } as z.infer<typeof createChannelInputSchema>;
+        if (currentRealtime && !matchingRealtime && createInput.settings) createInput.settings.modelProtocols = withoutRealtimeModelProtocols(createInput.settings.modelProtocols);
 
         if (isDuplicate && duplicateFromRow) {
           await duplicateChannel.mutateAsync({
@@ -1891,7 +2053,7 @@ export function ChannelsActionDialog({
   };
 
   const addSelectedDefaultModels = () => {
-    const newModels = selectedDefaultModels.filter((model) => !supportedModels.includes(model));
+    const newModels = activeDefaultSelection.filter((model) => !supportedModels.includes(model));
     if (newModels.length > 0) {
       setSupportedModels((prev) => [...prev, ...newModels]);
       setSelectedDefaultModels([]);
@@ -1905,21 +2067,19 @@ export function ChannelsActionDialog({
 
   const handleFetchModels = useCallback(async () => {
     const channelType = form.getValues('type');
-    const baseURL = form.getValues('baseURL');
+    const baseURL = getModelFetchBaseURL(selectedApiFormat, form.getValues('baseURL'), realtimeHost);
     const apiKeys = form.getValues('credentials.apiKeys');
     const oauthApiKey = form.getValues('credentials.apiKey');
     const vertexApiKeys = channelType === 'gemini_vertex' ? form.getValues('credentials.vertexApiKeys') : undefined;
     const selectedVertexCredential = vertexApiKeys?.find(
-      (credential) =>
-        credential.apiKey.trim().length > 0 &&
-        credential.projectID.trim().length > 0 &&
-        credential.region.trim().length > 0,
+      (credential) => credential.apiKey.trim().length > 0 && credential.projectID.trim().length > 0 && credential.region.trim().length > 0
     );
 
     if (!channelType || !baseURL) {
       return;
     }
 
+    const generation = ++catalogGeneration.current;
     try {
       // For OAuth-based providers (like Copilot), prefer oauthApiKey first
       let firstApiKey = '';
@@ -1934,37 +2094,63 @@ export function ChannelsActionDialog({
         });
       }
 
-      // Fall back to Vertex API keys if neither OAuth nor flat apiKeys are present
+      const claudeOAuth = channelType === 'claudecode' && authMode === 'official';
+      const sameSavedClaudeOAuth = claudeOAuth && keepSavedClaudeOAuth && baseURL === currentRow?.baseURL;
+      // A blank draft in official mode must not borrow the stored third-party key.
+      const includeChannelID = isEdit && (!claudeOAuth || sameSavedClaudeOAuth || !!firstApiKey);
       const result = await fetchModels.mutateAsync({
         channelType,
         baseURL,
-        apiKey: firstApiKey || undefined,
+        apiKey: sameSavedClaudeOAuth ? undefined : firstApiKey || undefined,
+        proxy: claudeOAuth
+          ? { type: proxyType, ...proxyConfig, disableConnectionReuse: currentRow?.settings?.proxy?.disableConnectionReuse ?? undefined }
+          : undefined,
         projectID: selectedVertexCredential?.projectID.trim() || undefined,
         region: selectedVertexCredential?.region.trim() || undefined,
-        channelID: isEdit ? currentRow?.id : undefined,
+        channelID: includeChannelID ? currentRow?.id : undefined,
       });
 
+      if (generation !== catalogGeneration.current) return;
       if (result.error) {
         toast.error(result.error);
         return;
       }
 
+      setModelCatalog(
+        channelType === 'codex' || (channelType === 'claudecode' && (claudeOAuth || result.fallback))
+          ? {
+              provider: channelType,
+              version: result.codexCatalogVersion,
+              fallback: result.fallback,
+              skippedReason: result.codexCatalogSkippedReason,
+              fallbackReason: result.fallbackReason,
+            }
+          : undefined
+      );
+
       const models = result.models.map((m) => m.id);
-      if (models?.length) {
-        setFetchedModels(models);
-        setUseFetchedModels(true);
-        setShowFetchedModelsPanel(true);
-        setShowSupportedModelsPanel(false);
-        setShowApiKeysPanel(false);
-        setSelectedFetchedModels([]);
-        setFetchedModelsSearch('');
-        setShowNotAddedModelsOnly(false);
-        setApplyPatternFilter(false);
+      const nextFetchedModelPrices: Record<string, ModelPrice> = {};
+      for (const model of result.models) {
+        if (model.pricing) {
+          nextFetchedModelPrices[model.id] = model.pricing;
+        }
       }
+      // Reflect the fetch result even when empty: a successful empty response must clear
+      // the previous fetch's models/prices instead of leaving stale data in the open panel.
+      setFetchedModels(models);
+      setFetchedModelPrices(nextFetchedModelPrices);
+      setUseFetchedModels(true);
+      setShowFetchedModelsPanel(true);
+      setShowSupportedModelsPanel(false);
+      setShowApiKeysPanel(false);
+      setSelectedFetchedModels([]);
+      setFetchedModelsSearch('');
+      setShowNotAddedModelsOnly(false);
+      setApplyPatternFilter(false);
     } catch (_error) {
       // Error is already handled by the mutation
     }
-  }, [fetchModels, form, isEdit, currentRow, authMode]);
+  }, [fetchModels, form, isEdit, currentRow, authMode, selectedApiFormat, realtimeHost, keepSavedClaudeOAuth, proxyConfig, proxyType]);
 
   const handleSyncNow = useCallback(async () => {
     if (!currentRow) return [];
@@ -1977,8 +2163,10 @@ export function ChannelsActionDialog({
     const formPattern = form.getValues('autoSyncModelPattern') || '';
     const result = await syncChannelModels.mutateAsync({
       channelID: channelId,
+      channelType: currentRow.type,
       pattern: formPattern.trim() ? formPattern : undefined,
     });
+    if (result.fallback) return [];
 
     // Sync is authoritative for both lists; refreshing only supportedModels
     // leaves manualModels stale and makes the header count drift from the badges.
@@ -1988,11 +2176,18 @@ export function ChannelsActionDialog({
   }, [currentRow, form, patternError, syncChannelModels]);
 
   const canFetchModels = () => {
-    const baseURL = form.watch('baseURL');
+    const baseURL = getModelFetchBaseURL(selectedApiFormat, form.watch('baseURL'), realtimeHost);
     const apiKeys = form.watch('credentials.apiKeys');
     const hasApiKey = apiKeys?.some((key) => key.trim().length > 0);
     const vertexApiKeys = form.watch('credentials.vertexApiKeys');
-    const hasVertexApiKey = vertexApiKeys?.some((credential) => credential.apiKey.trim().length > 0);
+    const vertexServiceAccounts = form.watch('credentials.vertexServiceAccounts');
+    const hasVertexCredential =
+      (vertexApiKeys?.some((credential) => (credential.apiKey?.trim().length ?? 0) > 0) ?? false) ||
+      (vertexServiceAccounts?.some((account) => (account.jsonData?.trim().length ?? 0) > 0) ?? false);
+
+    if (isClaudeCodeType) {
+      return !!baseURL && (authMode === 'official' || !!claudeCredential);
+    }
 
     if (isCodexType || isAntigravityType || isClineType || isXAISubscriptionType) {
       return !!baseURL;
@@ -2008,14 +2203,17 @@ export function ChannelsActionDialog({
       return !!baseURL;
     }
 
-    return !!baseURL && (isGeminiVertex ? hasVertexApiKey : hasApiKey);
+    return !!baseURL && (isGeminiVertex ? hasVertexCredential : hasApiKey);
   };
   // Memoize quick models to avoid re-evaluating on every render
   const currentType = form.watch('type');
   const quickModels = useMemo(() => {
+    const realtimeModels = getRealtimeQuickModels(selectedApiFormat);
+    if (realtimeModels) return realtimeModels;
     if (useFetchedModels || !currentType) return [];
     return getDefaultModels(currentType);
-  }, [currentType, useFetchedModels]);
+  }, [currentType, selectedApiFormat, useFetchedModels]);
+  const activeDefaultSelection = selectedDefaultModels.filter((model) => quickModels.includes(model));
 
   // Filter suggestions only; the complete fetched list still drives sync and deprecation checks.
   const filteredFetchedModels = useMemo(() => {
@@ -2048,8 +2246,10 @@ export function ChannelsActionDialog({
 
   // Select all filtered models
   const selectAllFilteredModels = useCallback(() => {
-    setSelectedFetchedModels(filteredFetchedModels);
-  }, [filteredFetchedModels]);
+    setSelectedFetchedModels(
+      modelCatalog?.fallback ? filteredFetchedModels.filter((model) => !supportedModels.includes(model)) : filteredFetchedModels
+    );
+  }, [modelCatalog, filteredFetchedModels, supportedModels]);
 
   // Deselect all
   const deselectAllFetchedModels = useCallback(() => {
@@ -2065,7 +2265,7 @@ export function ChannelsActionDialog({
 
       selectedFetchedModels.forEach((model) => {
         if (prev.includes(model)) {
-          modelsToRemove.push(model);
+          if (!modelCatalog?.fallback) modelsToRemove.push(model);
         } else {
           modelsToAdd.push(model);
         }
@@ -2081,7 +2281,7 @@ export function ChannelsActionDialog({
     }
 
     setSelectedFetchedModels([]);
-  }, [selectedFetchedModels]);
+  }, [modelCatalog, selectedFetchedModels]);
 
   // Close panel handler
   const closeFetchedModelsPanel = useCallback(() => {
@@ -2110,9 +2310,7 @@ export function ChannelsActionDialog({
     (keysToRemove: string[]) => {
       const currentKeys = form.getValues('credentials.apiKeys') || [];
       const keysToRemoveSet = new Set(keysToRemove.map((key) => key.trim()));
-      const validNextKeys = currentKeys
-        .map((key) => key.trim())
-        .filter((key) => key.length > 0 && !keysToRemoveSet.has(key));
+      const validNextKeys = currentKeys.map((key) => key.trim()).filter((key) => key.length > 0 && !keysToRemoveSet.has(key));
       if (validNextKeys.length === 0) {
         toast.error(t('channels.dialogs.fields.apiKey.mustKeepOne'));
         setConfirmRemoveSelectedOpen(false);
@@ -2129,6 +2327,7 @@ export function ChannelsActionDialog({
 
   // Remove deprecated models (models in supportedModels but not in fetchedModels and not manual)
   const removeDeprecatedModels = useCallback(() => {
+    if (modelCatalog?.fallback) return;
     const fetchedModelsSet = new Set(fetchedModels);
     const manualModelsSet = new Set(manualModels);
     // Deprecated = not fetched AND not manual
@@ -2137,7 +2336,7 @@ export function ChannelsActionDialog({
     setSupportedModels((prev) => prev.filter((model) => fetchedModelsSet.has(model) || manualModelsSet.has(model)));
     // Remove deprecated models from manualModels (should be none, but for consistency)
     setManualModels((prev) => prev.filter((model) => !deprecatedModels.includes(model)));
-  }, [fetchedModels, supportedModels, manualModels]);
+  }, [modelCatalog, fetchedModels, supportedModels, manualModels]);
 
   // Count of deprecated models
   const deprecatedModelsCount = useMemo(() => {
@@ -2155,7 +2354,10 @@ export function ChannelsActionDialog({
     return supportedModels.slice(0, MAX_MODELS_DISPLAY);
   }, [supportedModels]);
 
-  const modelGroups = useMemo(() => groupChannelModelEntries(supportedModels, modelPreview.data ?? []), [supportedModels, modelPreview.data]);
+  const modelGroups = useMemo(
+    () => groupChannelModelEntries(supportedModels, modelPreview.data ?? []),
+    [supportedModels, modelPreview.data]
+  );
 
   // Searching an alias retains its upstream model and all sibling aliases.
   const filteredSupportedModels = useMemo(() => {
@@ -2166,7 +2368,7 @@ export function ChannelsActionDialog({
   const fetchedModelsVirtualizer = useVirtualizer({
     count: filteredFetchedModels.length,
     getScrollElement: () => fetchedModelsParentRef.current,
-    estimateSize: () => 40,
+    estimateSize: () => 56,
     overscan: 5,
   });
 
@@ -2188,15 +2390,12 @@ export function ChannelsActionDialog({
     setSupportedModels(initialRow?.supportedModels || []);
     setManualModels(initialRow?.manualModels || []);
     setSelectedDefaultModels([]);
-    setFetchedModels([]);
-    setUseFetchedModels(false);
+    resetFetchedCatalog();
     // Reset expandable panel states
-    setShowFetchedModelsPanel(false);
     setShowSupportedModelsPanel(false);
     setShowApiKeysPanel(false);
     setFetchedModelsSearch('');
     setSupportedModelsSearch('');
-    setSelectedFetchedModels([]);
     setShowNotAddedModelsOnly(false);
     setApplyPatternFilter(false);
     setSupportedModelsExpanded(false);
@@ -2215,8 +2414,12 @@ export function ChannelsActionDialog({
     setProxyUrl(initialRow?.settings?.proxy?.url || '');
     setProxyUsername(initialRow?.settings?.proxy?.username || '');
     setProxyPassword(initialRow?.settings?.proxy?.password || '');
+    setRealtimeHost(initialRow?.settings?.realtime?.baseURL || undefined);
+    setRealtimeTimeout(getRealtimeHandshakeTimeoutInputValue(initialRow?.settings?.realtime?.handshakeTimeoutMs));
+    setRealtimeClientEventsPerSecond(getRealtimeClientEventsPerSecondInputValue(initialRow?.settings?.realtime?.clientEventsPerSecond));
     setPassThroughUserAgent(initialRow?.settings?.passThroughUserAgent ?? null);
     setPassThroughBody(initialRow?.settings?.passThroughBody ?? null);
+    setPreferResponsesWebSocket(undefined);
     setQuotaRoutingMode(recallQuotaRoutingMode(initialRow?.settings));
     setRetryableStatusCodesText(formatRetryableStatusCodes(initialRow?.settings?.retryableStatusCodes));
     setRetryableErrorPatternsText(formatRetryableErrorPatterns(initialRow?.settings?.retryableErrorPatterns));
@@ -2225,12 +2428,8 @@ export function ChannelsActionDialog({
     setApiKeyRoundRobinSwitchAfter(initialRow?.settings?.apiKeyRoundRobinSwitchAfter ?? 1);
 
     setResponseTimeoutMode(initialRow?.settings?.responseTimeout?.mode === 'CUSTOM' ? 'CUSTOM' : 'INHERIT');
-    setStreamFirstEventTimeoutText(
-      formatResponseTimeoutSeconds(initialRow?.settings?.responseTimeout?.streamFirstEventTimeoutSeconds)
-    );
-    setNonStreamResponseTimeoutText(
-      formatResponseTimeoutSeconds(initialRow?.settings?.responseTimeout?.nonStreamResponseTimeoutSeconds)
-    );
+    setStreamFirstEventTimeoutText(formatResponseTimeoutSeconds(initialRow?.settings?.responseTimeout?.streamFirstEventTimeoutSeconds));
+    setNonStreamResponseTimeoutText(formatResponseTimeoutSeconds(initialRow?.settings?.responseTimeout?.nonStreamResponseTimeoutSeconds));
     // Reset provider and API format state
     if (initialRow) {
       setSelectedProvider(getProviderFromChannelType(initialRow.type) || 'openai');
@@ -2238,7 +2437,8 @@ export function ChannelsActionDialog({
         getInitialApiFormatForChannel(
           initialRow.type,
           CHANNEL_CONFIGS[initialRow.type as ChannelType]?.apiFormat || OPENAI_CHAT_COMPLETIONS,
-          initialRow.settings?.modelProtocols
+          initialRow.settings?.modelProtocols,
+          initialRow.settings?.realtime
         )
       );
       setResponsesTransport(getResponsesTransportFromChannel(initialRow));
@@ -2286,7 +2486,7 @@ export function ChannelsActionDialog({
               className={`flex min-h-0 flex-1 flex-col overflow-hidden py-1 transition-all duration-300 ${showFetchedModelsPanel || showSupportedModelsPanel || showApiKeysPanel ? 'pr-2' : 'pr-0'}`}
             >
               <Form {...form}>
-                <form id='channel-form' onSubmit={form.handleSubmit(onSubmit)} className='flex min-h-0 flex-1 flex-col space-y-6 p-0.5'>
+                <form id='channel-form' noValidate onSubmit={form.handleSubmit(onSubmit)} className='flex min-h-0 flex-1 flex-col space-y-6 p-0.5'>
                   {/* Provider Selection - Left Side */}
                   <div className='flex min-h-0 flex-1 flex-col gap-4 overflow-hidden md:flex-row md:gap-6'>
                     <div className='flex max-h-48 min-h-0 w-full flex-shrink-0 flex-col md:max-h-none md:w-60'>
@@ -2294,7 +2494,7 @@ export function ChannelsActionDialog({
                         <FormLabel className='text-base font-semibold'>{t('channels.dialogs.fields.provider.label')}</FormLabel>
                         <div
                           ref={setProviderListRef}
-                          className={`flex-1 overflow-x-auto overflow-y-hidden pb-2 md:overflow-x-hidden md:overflow-y-auto md:pb-0 md:pr-2 ${isOAuthChannel ? 'cursor-not-allowed opacity-60' : ''}`}
+                          className={`flex-1 overflow-x-auto overflow-y-hidden pb-2 md:overflow-x-hidden md:overflow-y-auto md:pr-2 md:pb-0 ${isOAuthChannel ? 'cursor-not-allowed opacity-60' : ''}`}
                         >
                           <RadioGroup
                             value={selectedProvider}
@@ -2313,7 +2513,7 @@ export function ChannelsActionDialog({
                                   ref={(el) => {
                                     providerRefs.current[provider.key] = el;
                                   }}
-                                  className={`flex items-center space-x-3 rounded-lg border p-3 transition-colors shrink-0 md:w-full ${
+                                  className={`flex shrink-0 items-center space-x-3 rounded-lg border p-3 transition-colors md:w-full ${
                                     isProviderDisabled
                                       ? isSelected
                                         ? 'border-primary bg-muted/80 cursor-not-allowed shadow-sm'
@@ -2328,7 +2528,10 @@ export function ChannelsActionDialog({
                                     data-testid={`provider-${provider.key}`}
                                   />
                                   {Icon && <Icon size={20} className='flex-shrink-0' />}
-                                  <FormLabel htmlFor={`provider-${provider.key}`} className='flex-1 cursor-pointer whitespace-nowrap font-normal'>
+                                  <FormLabel
+                                    htmlFor={`provider-${provider.key}`}
+                                    className='flex-1 cursor-pointer font-normal whitespace-nowrap'
+                                  >
                                     {provider.label}
                                   </FormLabel>
                                 </div>
@@ -2342,71 +2545,74 @@ export function ChannelsActionDialog({
                     </div>
 
                     {/* Right Side - Form Fields */}
-                    <div className='flex-1 space-y-6 overflow-y-auto md:pr-4'>
-                      {selectedProvider !== 'jina' && selectedProvider !== 'codex' && selectedProvider !== 'claudecode' && selectedProvider !== 'typesafe' && (
-                        <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8'>
-                          <FormLabel className='pt-2 font-medium md:col-span-2 md:text-right'>
-                            {t('channels.dialogs.fields.apiFormat.label')}
-                          </FormLabel>
-                          <div className='max-w-64 space-y-1 md:col-span-6 md:max-w-none'>
-                            <SelectDropdown
-                              key={selectedProvider}
-                              defaultValue={selectedApiFormatOption}
-                              onValueChange={(value) => handleApiFormatChange(value as ApiFormatOption)}
-                              disabled={!!isOAuthChannel}
-                              placeholder={t('channels.dialogs.fields.apiFormat.placeholder')}
-                              data-testid='api-format-select'
-                              isControlled={true}
-                              items={availableApiFormatOptions.map((format) => ({
-                                value: format,
-                                label: getApiFormatOptionLabel(format),
-                              }))}
-                            />
-                            {selectedApiFormat === 'gemini/contents' && (
-                              <div className='mt-3'>
-                                <label
-                                  className={`flex items-center gap-2 text-sm ${isOAuthChannel ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
-                                >
-                                  <Checkbox
-                                    checked={useGeminiVertex}
-                                    onCheckedChange={(checked) => handleGeminiVertexChange(checked === true)}
-                                    disabled={!!isOAuthChannel}
-                                  />
-                                  <span>{t('channels.dialogs.fields.apiFormat.geminiVertex.label')}</span>
-                                </label>
-                              </div>
-                            )}
-                            {selectedApiFormat === 'anthropic/messages' && selectedProvider === 'anthropic' && (
-                              <div className='mt-3 space-y-2'>
-                                <label
-                                  className={`flex items-center gap-2 text-sm ${isOAuthChannel ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
-                                >
-                                  <Checkbox
-                                    checked={useAnthropicAws}
-                                    onCheckedChange={(checked) => handleAnthropicAwsChange(checked === true)}
-                                    disabled={!!isOAuthChannel}
-                                  />
-                                  <span>{t('channels.dialogs.fields.apiFormat.anthropicAWS.label')}</span>
-                                </label>
-                              </div>
-                            )}
-                            {selectedApiFormat === 'anthropic/messages' && selectedProvider === 'moonshot' && (
-                              <div className='mt-3 space-y-2'>
-                                <label
-                                  className={`flex items-center gap-2 text-sm ${isOAuthChannel ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
-                                >
-                                  <Checkbox
-                                    checked={useKimiCoding}
-                                    onCheckedChange={(checked) => handleKimiCodingChange(checked === true)}
-                                    disabled={!!isOAuthChannel}
-                                  />
-                                  <span>{t('channels.dialogs.fields.apiFormat.kimiCoding.label')}</span>
-                                </label>
-                              </div>
-                            )}
-                          </div>
-                        </FormItem>
-                      )}
+                    <div className='min-w-0 flex-1 space-y-6 overflow-y-auto md:pr-4 [&_[role=combobox]]:min-w-0 [&_[role=combobox]]:max-w-full [&_[data-slot=select-value]]:min-w-0'>
+                      {selectedProvider !== 'jina' &&
+                        selectedProvider !== 'codex' &&
+                        selectedProvider !== 'claudecode' &&
+                        selectedProvider !== 'typesafe' && (
+                          <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8'>
+                            <FormLabel className='pt-2 font-medium md:col-span-2 md:text-right'>
+                              {t('channels.dialogs.fields.apiFormat.label')}
+                            </FormLabel>
+                            <div className='max-w-64 space-y-1 md:col-span-6 md:max-w-none'>
+                              <SelectDropdown
+                                key={selectedProvider}
+                                defaultValue={selectedApiFormatOption}
+                                onValueChange={(value) => handleApiFormatChange(value as ApiFormatOption)}
+                                disabled={!!isOAuthChannel}
+                                placeholder={t('channels.dialogs.fields.apiFormat.placeholder')}
+                                data-testid='api-format-select'
+                                isControlled={true}
+                                items={availableApiFormatOptions.map((format) => ({
+                                  value: format,
+                                  label: getApiFormatOptionLabel(format),
+                                }))}
+                              />
+                              {selectedApiFormat === 'gemini/contents' && (
+                                <div className='mt-3'>
+                                  <label
+                                    className={`flex items-center gap-2 text-sm ${isOAuthChannel ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+                                  >
+                                    <Checkbox
+                                      checked={useGeminiVertex}
+                                      onCheckedChange={(checked) => handleGeminiVertexChange(checked === true)}
+                                      disabled={!!isOAuthChannel}
+                                    />
+                                    <span>{t('channels.dialogs.fields.apiFormat.geminiVertex.label')}</span>
+                                  </label>
+                                </div>
+                              )}
+                              {selectedApiFormat === 'anthropic/messages' && selectedProvider === 'anthropic' && (
+                                <div className='mt-3 space-y-2'>
+                                  <label
+                                    className={`flex items-center gap-2 text-sm ${isOAuthChannel ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+                                  >
+                                    <Checkbox
+                                      checked={useAnthropicAws}
+                                      onCheckedChange={(checked) => handleAnthropicAwsChange(checked === true)}
+                                      disabled={!!isOAuthChannel}
+                                    />
+                                    <span>{t('channels.dialogs.fields.apiFormat.anthropicAWS.label')}</span>
+                                  </label>
+                                </div>
+                              )}
+                              {selectedApiFormat === 'anthropic/messages' && selectedProvider === 'moonshot' && (
+                                <div className='mt-3 space-y-2'>
+                                  <label
+                                    className={`flex items-center gap-2 text-sm ${isOAuthChannel ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+                                  >
+                                    <Checkbox
+                                      checked={useKimiCoding}
+                                      onCheckedChange={(checked) => handleKimiCodingChange(checked === true)}
+                                      disabled={!!isOAuthChannel}
+                                    />
+                                    <span>{t('channels.dialogs.fields.apiFormat.kimiCoding.label')}</span>
+                                  </label>
+                                </div>
+                              )}
+                            </div>
+                          </FormItem>
+                        )}
                       {selectedProvider === 'codex' && (
                         <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8'>
                           <FormLabel className='pt-2 font-medium md:col-span-2 md:text-right'>
@@ -2429,13 +2635,34 @@ export function ChannelsActionDialog({
                                 {t('channels.dialogs.fields.apiFormat.codexWebSocket.derivedURL', { url: codexResponsesWebSocketURL })}
                               </p>
                             )}
-                            {codexResponsesWebSocket && (initialCodexResponses.webSocketOnly || hasCodexResponsesWebSocketOverrideReplacement(initialRow)) && (
-                              <p className='text-xs text-amber-600 dark:text-amber-400' data-testid='codex-responses-websocket-upgrade-note'>
-                                {t(initialCodexResponses.webSocketOnly
-                                  ? 'channels.dialogs.fields.apiFormat.codexWebSocket.legacyUpgrade'
-                                  : 'channels.dialogs.fields.apiFormat.codexWebSocket.overrideReplacement')}
-                              </p>
+                            {codexResponsesWebSocket && (
+                              <label className='flex cursor-pointer items-center justify-between gap-4 py-2'>
+                                <span className='space-y-1'>
+                                  <span className='block text-sm font-medium'>{t('channels.endpoints.preferResponsesWebSocket.label')}</span>
+                                  <span className='text-muted-foreground block text-xs'>
+                                    {t('channels.endpoints.preferResponsesWebSocket.description')}
+                                  </span>
+                                </span>
+                                <Switch
+                                  checked={preferResponsesWebSocket ?? initialRow?.settings?.preferResponsesWebSocket ?? false}
+                                  onCheckedChange={setPreferResponsesWebSocket}
+                                  data-testid='codex-prefer-responses-websocket'
+                                />
+                              </label>
                             )}
+                            {codexResponsesWebSocket &&
+                              (initialCodexResponses.webSocketOnly || hasCodexResponsesWebSocketOverrideReplacement(initialRow)) && (
+                                <p
+                                  className='text-xs text-amber-600 dark:text-amber-400'
+                                  data-testid='codex-responses-websocket-upgrade-note'
+                                >
+                                  {t(
+                                    initialCodexResponses.webSocketOnly
+                                      ? 'channels.dialogs.fields.apiFormat.codexWebSocket.legacyUpgrade'
+                                      : 'channels.dialogs.fields.apiFormat.codexWebSocket.overrideReplacement'
+                                  )}
+                                </p>
+                              )}
                           </div>
                         </FormItem>
                       )}
@@ -2690,7 +2917,12 @@ export function ChannelsActionDialog({
                                       className='min-h-[160px] resize-y font-mono text-xs'
                                       data-testid='codex-auth-json-input'
                                     />
-                                    <Button type='button' variant='secondary' onClick={applyCodexAuthJSON} data-testid='codex-auth-json-apply'>
+                                    <Button
+                                      type='button'
+                                      variant='secondary'
+                                      onClick={applyCodexAuthJSON}
+                                      data-testid='codex-auth-json-apply'
+                                    >
                                       {t('channels.dialogs.codexAuthJson.applyButton')}
                                     </Button>
                                     <p className='text-muted-foreground text-xs'>{t('channels.dialogs.codexAuthJson.description')}</p>
@@ -2777,18 +3009,28 @@ export function ChannelsActionDialog({
                                     data-testid='channel-base-url-select'
                                   />
                                 ) : (
+                                  // Use type='url' (ignored by Bitwarden's field collector) and autoComplete='off'
+                                  // so password managers do not treat Base URL as a login or password field.
                                   <Input
-                                    placeholder={baseURLPlaceholder}
-                                    autoComplete='new-password'
+                                    {...field}
+                                    type='url'
+                                    value={isRealtimeProtocol(selectedApiFormat)
+                                      ? getChannelBaseURLInputValue(selectedApiFormat, field.value, realtimeHost)
+                                      : field.value ?? ''}
+                                    onChange={isRealtimeProtocol(selectedApiFormat) ? (event) => setRealtimeHost(event.target.value) : field.onChange}
+                                    placeholder={isRealtimeProtocol(selectedApiFormat) ? '' : baseURLPlaceholder}
+                                    autoComplete='off'
+                                    data-bwignore='true'
+                                    data-1p-ignore='true'
+                                    data-lpignore='true'
                                     data-form-type='other'
-                                    aria-invalid={!!fieldState.error}
+                                    aria-invalid={!isRealtimeProtocol(selectedApiFormat) && !!fieldState.error}
                                     data-testid='channel-base-url-input'
                                     disabled={
                                       (isCodexType && authMode !== 'third-party') ||
                                       (isClaudeCodeType && authMode === 'official') ||
                                       isXAISubscriptionType
                                     }
-                                    {...field}
                                   />
                                 )}
                                 <FormMessage />
@@ -2802,16 +3044,28 @@ export function ChannelsActionDialog({
                         <FormField
                           control={form.control}
                           name='credentials.vertexApiKeys'
-                          render={({ field }) => {
-                            const credentials = field.value || [];
+                          render={({ fieldState }) => {
+                            const apiKeyRows = vertexApiKeyFields.fields;
+                            const watchedServiceAccounts = form.watch('credentials.vertexServiceAccounts');
+                            const serviceAccountRows = vertexServiceAccountFields.fields.map((row, index) => ({
+                              ...row,
+                              ...watchedServiceAccounts?.[index],
+                            }));
                             return (
                               <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8'>
                                 <FormLabel className='pt-2 font-medium md:col-span-2 md:text-right'>
-                                  {t('channels.dialogs.fields.vertexApiKey.label')}
+                                  {t('channels.dialogs.fields.vertexCredential.label')}
                                 </FormLabel>
-                                <div className='space-y-3 md:col-span-6'>
-                                  {credentials.map((_, index) => (
-                                    <div className='grid gap-3 rounded-md border p-3' key={vertexApiKeyFields.fields[index]?.id ?? index}>
+                                <div className='min-w-0 space-y-3 md:col-span-6'>
+                                  {/* API key entries render first so the list order matches the management dialog. */}
+                                  {apiKeyRows.map((_, index) => (
+                                    <div
+                                      className='grid gap-3 rounded-md border p-3'
+                                      key={vertexApiKeyFields.fields[index]?.id ?? index}
+                                    >
+                                      <div className='flex items-center gap-2'>
+                                        <Badge variant='secondary'>{t('channels.dialogs.fields.vertexCredential.apiKeyBadge')}</Badge>
+                                      </div>
                                       <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_11rem_auto] sm:items-end'>
                                         <FormField
                                           control={form.control}
@@ -2819,13 +3073,13 @@ export function ChannelsActionDialog({
                                           render={({ field: rowField }) => (
                                             <FormItem className='grid gap-1.5'>
                                               <FormLabel className='text-muted-foreground text-xs font-medium'>
-                                                {t('channels.dialogs.fields.vertexApiKey.projectIDLabel')}
+                                                {t('channels.dialogs.fields.vertexCredential.projectIDLabel')}
                                               </FormLabel>
                                               <FormControl>
                                                 <Input
                                                   value={rowField.value}
                                                   onChange={(event) => rowField.onChange(event.target.value)}
-                                                  placeholder={t('channels.dialogs.fields.vertexApiKey.projectIDPlaceholder')}
+                                                  placeholder={t('channels.dialogs.fields.vertexCredential.projectIDPlaceholder')}
                                                 />
                                               </FormControl>
                                               <FormMessage />
@@ -2838,13 +3092,13 @@ export function ChannelsActionDialog({
                                           render={({ field: rowField }) => (
                                             <FormItem className='grid gap-1.5'>
                                               <FormLabel className='text-muted-foreground text-xs font-medium'>
-                                                {t('channels.dialogs.fields.vertexApiKey.regionLabel')}
+                                                {t('channels.dialogs.fields.vertexCredential.regionLabel')}
                                               </FormLabel>
                                               <FormControl>
                                                 <Input
                                                   value={rowField.value}
                                                   onChange={(event) => rowField.onChange(event.target.value)}
-                                                  placeholder='global'
+                                                  placeholder={VERTEX_DEFAULT_REGION}
                                                 />
                                               </FormControl>
                                               <FormMessage />
@@ -2856,8 +3110,7 @@ export function ChannelsActionDialog({
                                           variant='ghost'
                                           size='icon'
                                           onClick={() => vertexApiKeyFields.remove(index)}
-                                          disabled={credentials.length <= 1}
-                                          aria-label={t('channels.dialogs.fields.vertexApiKey.remove')}
+                                          aria-label={t('channels.dialogs.fields.vertexCredential.remove')}
                                         >
                                           <Trash2 className='h-4 w-4' />
                                         </Button>
@@ -2868,14 +3121,14 @@ export function ChannelsActionDialog({
                                         render={({ field: rowField }) => (
                                           <FormItem className='grid gap-1.5'>
                                             <FormLabel className='text-muted-foreground text-xs font-medium'>
-                                              {t('channels.dialogs.fields.vertexApiKey.apiKeyLabel')}
+                                              {t('channels.dialogs.fields.vertexCredential.apiKeyLabel')}
                                             </FormLabel>
                                             <FormControl>
                                               <Input
                                                 type='password'
                                                 value={rowField.value}
                                                 onChange={(event) => rowField.onChange(event.target.value)}
-                                                placeholder={t('channels.dialogs.fields.vertexApiKey.apiKeyPlaceholder')}
+                                                placeholder={t('channels.dialogs.fields.vertexCredential.apiKeyPlaceholder')}
                                               />
                                             </FormControl>
                                             <FormMessage />
@@ -2884,16 +3137,214 @@ export function ChannelsActionDialog({
                                       />
                                     </div>
                                   ))}
-                                  <Button
-                                    type='button'
-                                    variant='secondary'
-                                    onClick={() => vertexApiKeyFields.append({ projectID: '', apiKey: '', region: 'global' })}
-                                  >
-                                    <Plus className='mr-2 h-4 w-4' />
-                                    {t('channels.dialogs.fields.vertexApiKey.add')}
-                                  </Button>
-                                  <FormDescription>{t('channels.dialogs.fields.vertexApiKey.description')}</FormDescription>
-                                  <FormMessage />
+
+                                  {/* Service account entries render second and keep the pasted JSON hidden until edited. */}
+                                  {serviceAccountRows.map((row, index) => {
+                                    const fieldID = vertexServiceAccountFields.fields[index]?.id ?? `service-account-${index}`;
+                                    const identity = getVertexServiceAccountIdentity(row.jsonData);
+                                    const isRevealed = row.jsonData.trim().length === 0 || revealedServiceAccountIds.has(fieldID);
+                                    const revealJSON = () =>
+                                      setRevealedServiceAccountIds((previous) => new Set(previous).add(fieldID));
+                                    return (
+                                      <div className='grid min-w-0 grid-cols-1 gap-3 rounded-md border p-3' key={fieldID}>
+                                        <div className='flex flex-wrap items-center justify-between gap-2'>
+                                          <Badge variant='secondary'>
+                                            {t('channels.dialogs.fields.vertexCredential.serviceAccountBadge')}
+                                          </Badge>
+                                          <span className='text-muted-foreground truncate text-xs'>
+                                            {identity.clientEmail ||
+                                              t('channels.dialogs.fields.vertexCredential.serviceAccountMissing')}
+                                          </span>
+                                        </div>
+                                        <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_11rem_auto] sm:items-end'>
+                                          <FormField
+                                            control={form.control}
+                                            name={`credentials.vertexServiceAccounts.${index}.projectID`}
+                                            render={({ field: rowField }) => (
+                                              <FormItem className='grid gap-1.5'>
+                                                <FormLabel className='text-muted-foreground text-xs font-medium'>
+                                                  {t('channels.dialogs.fields.vertexCredential.projectIDLabel')}
+                                                </FormLabel>
+                                                <FormControl>
+                                                  <Input
+                                                    value={rowField.value}
+                                                    onChange={(event) => rowField.onChange(event.target.value)}
+                                                    placeholder={t('channels.dialogs.fields.vertexCredential.projectIDPlaceholder')}
+                                                  />
+                                                </FormControl>
+                                                <FormMessage />
+                                              </FormItem>
+                                            )}
+                                          />
+                                          <FormField
+                                            control={form.control}
+                                            name={`credentials.vertexServiceAccounts.${index}.region`}
+                                            render={({ field: rowField }) => (
+                                              <FormItem className='grid gap-1.5'>
+                                                <FormLabel className='text-muted-foreground text-xs font-medium'>
+                                                  {t('channels.dialogs.fields.vertexCredential.regionLabel')}
+                                                </FormLabel>
+                                                <FormControl>
+                                                  <Input
+                                                    value={rowField.value}
+                                                    onChange={(event) => rowField.onChange(event.target.value)}
+                                                    placeholder={VERTEX_DEFAULT_REGION}
+                                                  />
+                                                </FormControl>
+                                                <FormMessage />
+                                              </FormItem>
+                                            )}
+                                          />
+                                          <Button
+                                            type='button'
+                                            variant='ghost'
+                                            size='icon'
+                                            onClick={() => vertexServiceAccountFields.remove(index)}
+                                            aria-label={t('channels.dialogs.fields.vertexCredential.remove')}
+                                          >
+                                            <Trash2 className='h-4 w-4' />
+                                          </Button>
+                                        </div>
+                                        <FormField
+                                          control={form.control}
+                                          name={`credentials.vertexServiceAccounts.${index}.jsonData`}
+                                          render={({ field: rowField }) => (
+                                            <FormItem className='grid min-w-0 grid-cols-1 gap-1.5'>
+                                              <FormLabel className='text-muted-foreground text-xs font-medium'>
+                                                {t('channels.dialogs.fields.vertexCredential.jsonLabel')}
+                                              </FormLabel>
+                                              {isRevealed ? (
+                                                <>
+                                                  <FormControl>
+                                                    <Textarea
+                                                      value={rowField.value}
+                                                      onChange={(event) => {
+                                                        revealJSON();
+                                                        vertexJSONReads.current.delete(fieldID);
+                                                        rowField.onChange(event.target.value);
+                                                        const parsed = parseVertexServiceAccountJSON(event.target.value);
+                                                        if (parsed.ok && !form.getValues(`credentials.vertexServiceAccounts.${index}.projectID`)?.trim()) {
+                                                          form.setValue(`credentials.vertexServiceAccounts.${index}.projectID`, parsed.value.projectID, {
+                                                            shouldDirty: true,
+                                                            shouldValidate: true,
+                                                          });
+                                                        }
+                                                      }}
+                                                      onBlur={rowField.onBlur}
+                                                      placeholder={t('channels.dialogs.fields.vertexCredential.jsonPlaceholder')}
+                                                      rows={3}
+                                                      wrap='off'
+                                                      className='field-sizing-fixed min-h-0 min-w-0 max-w-full resize overflow-x-auto whitespace-pre font-mono text-xs'
+                                                    />
+                                                  </FormControl>
+                                                  <div className='flex flex-wrap items-center gap-2'>
+                                                    <Button type='button' variant='outline' size='sm' asChild>
+                                                      <label className='cursor-pointer'>
+                                                        <input
+                                                          type='file'
+                                                          accept='.json,application/json'
+                                                          className='hidden'
+                                                          onChange={(event) => {
+                                                            const input = event.currentTarget;
+                                                            const file = event.target.files?.[0];
+                                                            event.target.value = '';
+                                                            if (!file) return;
+                                                            const readID = Symbol();
+                                                            vertexJSONReads.current.set(fieldID, readID);
+                                                            void file.text().then((text) => {
+                                                              const currentIndex = vertexServiceAccountRowsRef.current.findIndex((field) => field.id === fieldID);
+                                                              if (!input.isConnected || currentIndex < 0 || vertexJSONReads.current.get(fieldID) !== readID) return;
+                                                              const parsed = parseVertexServiceAccountJSON(text);
+                                                              if (!parsed.ok) {
+                                                                toast.error(vertexServiceAccountParseErrorMessage(parsed.error));
+                                                              }
+                                                              form.setValue(`credentials.vertexServiceAccounts.${currentIndex}.jsonData`, text, {
+                                                                shouldDirty: true,
+                                                                shouldValidate: true,
+                                                              });
+                                                              if (parsed.ok && !form.getValues(`credentials.vertexServiceAccounts.${currentIndex}.projectID`)?.trim()) {
+                                                                form.setValue(`credentials.vertexServiceAccounts.${currentIndex}.projectID`, parsed.value.projectID, {
+                                                                  shouldDirty: true,
+                                                                  shouldValidate: true,
+                                                                });
+                                                              }
+                                                              revealJSON();
+                                                            }).catch(() => {
+                                                              if (input.isConnected && vertexJSONReads.current.get(fieldID) === readID) {
+                                                                toast.error(t('channels.dialogs.fields.vertexCredential.readFileError'));
+                                                              }
+                                                            });
+                                                          }}
+                                                        />
+                                                        <Upload className='mr-2 h-4 w-4' />
+                                                        {t('channels.dialogs.fields.vertexCredential.loadFile')}
+                                                      </label>
+                                                    </Button>
+                                                    {row.jsonData.trim().length > 0 && (
+                                                      <Button
+                                                        type='button'
+                                                        variant='ghost'
+                                                        size='sm'
+                                                        onClick={() =>
+                                                          setRevealedServiceAccountIds((previous) => {
+                                                            const next = new Set(previous);
+                                                            next.delete(fieldID);
+                                                            return next;
+                                                          })
+                                                        }
+                                                      >
+                                                        {t('channels.dialogs.fields.vertexCredential.hideJSON')}
+                                                      </Button>
+                                                    )}
+                                                  </div>
+                                                </>
+                                              ) : (
+                                                <div className='flex flex-wrap items-center gap-2'>
+                                                  <span className='text-muted-foreground text-xs'>
+                                                    {t('channels.dialogs.fields.vertexCredential.jsonHidden')}
+                                                  </span>
+                                                  <Button type='button' variant='outline' size='sm' onClick={revealJSON}>
+                                                    {t('channels.dialogs.fields.vertexCredential.editJSON')}
+                                                  </Button>
+                                                </div>
+                                              )}
+                                              <FormMessage />
+                                            </FormItem>
+                                          )}
+                                        />
+                                      </div>
+                                    );
+                                  })}
+
+                                  <div className='flex flex-wrap gap-2'>
+                                    <Button
+                                      type='button'
+                                      variant='secondary'
+                                      onClick={() => vertexApiKeyFields.append(emptyVertexAPIKey())}
+                                    >
+                                      <Plus className='mr-2 h-4 w-4' />
+                                      {t('channels.dialogs.fields.vertexCredential.addApiKey')}
+                                    </Button>
+                                    <Button
+                                      type='button'
+                                      variant='secondary'
+                                      onClick={() => {
+                                        vertexServiceAccountFields.append(emptyVertexServiceAccount());
+                                        void form.trigger('credentials.vertexServiceAccounts');
+                                      }}
+                                    >
+                                      <Plus className='mr-2 h-4 w-4' />
+                                      {t('channels.dialogs.fields.vertexCredential.addServiceAccount')}
+                                    </Button>
+                                  </div>
+                                  <FormDescription>{t('channels.dialogs.fields.vertexCredential.description')}</FormDescription>
+                                  {fieldState.error?.root?.message ? (
+                                    <p className='text-destructive text-sm' role='alert'>
+                                      {fieldState.error.root.message}
+                                    </p>
+                                  ) : (
+                                    <FormMessage />
+                                  )}
                                 </div>
                               </FormItem>
                             );
@@ -2901,7 +3352,8 @@ export function ChannelsActionDialog({
                         />
                       )}
 
-                      {(!isGeminiVertex && (!(isCodexType || isClaudeCodeType || isCopilotType || isXAISubscriptionType) || authMode === 'third-party')) &&
+                      {!isGeminiVertex &&
+                        (!(isCodexType || isClaudeCodeType || isCopilotType || isXAISubscriptionType) || authMode === 'third-party') &&
                         selectedProvider !== 'antigravity' &&
                         selectedType !== 'anthropic_gcp' && (
                           <FormField
@@ -2937,7 +3389,10 @@ export function ChannelsActionDialog({
                                             readOnly={!showApiKey}
                                             placeholder={t('channels.dialogs.fields.apiKey.editPlaceholder')}
                                             className='min-h-[80px] resize-y pr-10 font-mono text-sm md:col-span-6'
-                                            autoComplete='new-password'
+                                            autoComplete='off'
+                                            data-bwignore='true'
+                                            data-1p-ignore='true'
+                                            data-lpignore='true'
                                             data-form-type='other'
                                             spellCheck={false}
                                             aria-invalid={!!fieldState.error}
@@ -3007,7 +3462,10 @@ export function ChannelsActionDialog({
                                         onBlur={() => field.onBlur()}
                                         placeholder={t('channels.dialogs.fields.apiKey.placeholder')}
                                         className='min-h-[80px] resize-y font-mono text-sm md:col-span-6'
-                                        autoComplete='new-password'
+                                        autoComplete='off'
+                                        data-bwignore='true'
+                                        data-1p-ignore='true'
+                                        data-lpignore='true'
                                         data-form-type='other'
                                         spellCheck={false}
                                         aria-invalid={!!fieldState.error}
@@ -3023,7 +3481,7 @@ export function ChannelsActionDialog({
                           />
                         )}
 
-<ApiKeyStrategyFields
+                      <ApiKeyStrategyFields
                         value={apiKeyStrategy}
                         switchAfter={apiKeyRoundRobinSwitchAfter}
                         onChange={(value) => setApiKeyStrategy(value)}
@@ -3043,15 +3501,16 @@ export function ChannelsActionDialog({
                                 <Input
                                   type='password'
                                   placeholder={t('channels.dialogs.fields.managementApiKey.placeholder')}
-                                  autoComplete='new-password'
+                                  autoComplete='off'
+                                  data-bwignore='true'
+                                  data-1p-ignore='true'
+                                  data-lpignore='true'
                                   data-form-type='other'
                                   spellCheck={false}
                                   {...field}
                                   value={field.value ?? ''}
                                 />
-                                <p className='text-muted-foreground text-xs'>
-                                  {t('channels.dialogs.fields.managementApiKey.hint')}
-                                </p>
+                                <p className='text-muted-foreground text-xs'>{t('channels.dialogs.fields.managementApiKey.hint')}</p>
                               </div>
                             </FormItem>
                           )}
@@ -3075,7 +3534,10 @@ export function ChannelsActionDialog({
                                     onChange={field.onChange}
                                     onBlur={field.onBlur}
                                     placeholder={t('channels.dialogs.fields.commandCodeQuota.authCookie.placeholder')}
-                                    autoComplete='new-password'
+                                    autoComplete='off'
+                                    data-bwignore='true'
+                                    data-1p-ignore='true'
+                                    data-lpignore='true'
                                     data-form-type='other'
                                     spellCheck={false}
                                     aria-invalid={!!fieldState.error}
@@ -3119,7 +3581,10 @@ export function ChannelsActionDialog({
                                     onChange={field.onChange}
                                     onBlur={field.onBlur}
                                     placeholder={t('channels.dialogs.fields.ollamaQuota.authCookie.placeholder')}
-                                    autoComplete='new-password'
+                                    autoComplete='off'
+                                    data-bwignore='true'
+                                    data-1p-ignore='true'
+                                    data-lpignore='true'
                                     data-form-type='other'
                                     spellCheck={false}
                                     aria-invalid={!!fieldState.error}
@@ -3151,24 +3616,27 @@ export function ChannelsActionDialog({
                           {t('channels.dialogs.fields.quotaRoutingMode.label')}
                         </FormLabel>
                         <div className='space-y-1 md:col-span-6'>
-                          <Select
-                            value={quotaRoutingMode}
-                            onValueChange={(value) => setQuotaRoutingMode(value as ChannelQuotaRoutingMode)}
-                          >
+                          <Select value={quotaRoutingMode} onValueChange={(value) => setQuotaRoutingMode(value as ChannelQuotaRoutingMode)}>
                             <SelectTrigger>
                               <SelectValue placeholder={t('channels.dialogs.fields.quotaRoutingMode.options.INHERIT')} />
                             </SelectTrigger>
                             <SelectContent>
-                               <SelectItem value='INHERIT'>
-                                 {quotaRoutingSettings?.defaultMode
-                                   ? t('channels.dialogs.fields.quotaRoutingMode.options.INHERIT_WITH_MODE', {
-                                       mode: t(`channels.dialogs.fields.quotaRoutingMode.options.${quotaRoutingSettings.defaultMode}`),
-                                     })
-                                   : t('channels.dialogs.fields.quotaRoutingMode.options.INHERIT')}
-                               </SelectItem>
-                              <SelectItem value='IGNORE_QUOTA'>{t('channels.dialogs.fields.quotaRoutingMode.options.IGNORE_QUOTA')}</SelectItem>
-                              <SelectItem value='REMOVE_ON_EXHAUSTED'>{t('channels.dialogs.fields.quotaRoutingMode.options.REMOVE_ON_EXHAUSTED')}</SelectItem>
-                              <SelectItem value='BACKPRESSURE'>{t('channels.dialogs.fields.quotaRoutingMode.options.BACKPRESSURE')}</SelectItem>
+                              <SelectItem value='INHERIT'>
+                                {quotaRoutingSettings?.defaultMode
+                                  ? t('channels.dialogs.fields.quotaRoutingMode.options.INHERIT_WITH_MODE', {
+                                      mode: t(`channels.dialogs.fields.quotaRoutingMode.options.${quotaRoutingSettings.defaultMode}`),
+                                    })
+                                  : t('channels.dialogs.fields.quotaRoutingMode.options.INHERIT')}
+                              </SelectItem>
+                              <SelectItem value='IGNORE_QUOTA'>
+                                {t('channels.dialogs.fields.quotaRoutingMode.options.IGNORE_QUOTA')}
+                              </SelectItem>
+                              <SelectItem value='REMOVE_ON_EXHAUSTED'>
+                                {t('channels.dialogs.fields.quotaRoutingMode.options.REMOVE_ON_EXHAUSTED')}
+                              </SelectItem>
+                              <SelectItem value='BACKPRESSURE'>
+                                {t('channels.dialogs.fields.quotaRoutingMode.options.BACKPRESSURE')}
+                              </SelectItem>
                             </SelectContent>
                           </Select>
                           <FormDescription className='text-xs'>
@@ -3387,6 +3855,7 @@ export function ChannelsActionDialog({
                               <div className='flex items-center gap-2'>
                                 <Button
                                   type='button'
+                                  data-testid='fetch-channel-models'
                                   onClick={handleFetchModels}
                                   size='sm'
                                   variant='outline'
@@ -3400,7 +3869,7 @@ export function ChannelsActionDialog({
                                   onClick={addSelectedDefaultModels}
                                   size='sm'
                                   variant='outline'
-                                  disabled={selectedDefaultModels.length === 0}
+                                  disabled={activeDefaultSelection.length === 0}
                                   data-testid='add-selected-models-button'
                                 >
                                   <Plus className='mr-1 h-4 w-4' />
@@ -3412,13 +3881,13 @@ export function ChannelsActionDialog({
                               {quickModels.map((model: string) => (
                                 <Badge
                                   key={model}
-                                  variant={selectedDefaultModels.includes(model) ? 'default' : 'secondary'}
+                                  variant={activeDefaultSelection.includes(model) ? 'default' : 'secondary'}
                                   className='cursor-pointer text-xs'
                                   onClick={() => toggleDefaultModel(model)}
                                   data-testid={`quick-model-${model}`}
                                 >
                                   {model}
-                                  {selectedDefaultModels.includes(model) && <span className='ml-1'>✓</span>}
+                                  {activeDefaultSelection.includes(model) && <span className='ml-1'>✓</span>}
                                 </Badge>
                               ))}
                             </div>
@@ -3665,6 +4134,71 @@ export function ChannelsActionDialog({
                         </div>
                       </FormItem>
 
+                      {isRealtimeProtocol(selectedApiFormat) && (
+                        <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8' data-testid='channel-realtime-timeout'>
+                          <div className='flex items-center gap-1.5 pt-2 md:col-span-2 md:justify-start'>
+                            <FormLabel className='font-medium'>{t('channels.endpoints.realtime.handshakeTimeout')}</FormLabel>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type='button'
+                                  className='text-muted-foreground hover:text-foreground inline-flex items-center'
+                                  aria-label={t('channels.endpoints.realtime.handshakeTimeoutHint')}
+                                >
+                                  <Info className='h-3.5 w-3.5' />
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent className='max-w-sm'>
+                                <p>{t('channels.endpoints.realtime.handshakeTimeoutHint')}</p>
+                              </TooltipContent>
+                            </Tooltip>
+                          </div>
+                          <div className='space-y-1 md:col-span-6'>
+                            <Input
+                              type='number'
+                              min={1000}
+                              max={60000}
+                              value={realtimeTimeout}
+                              placeholder={t('channels.endpoints.realtime.handshakeTimeoutPlaceholder')}
+                              onChange={(event) => setRealtimeTimeout(event.target.value)}
+                            />
+                          </div>
+                        </FormItem>
+                      )}
+
+                      {isRealtimeProtocol(selectedApiFormat) && (
+                        <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8' data-testid='channel-realtime-client-events-per-second'>
+                          <div className='flex items-center gap-1.5 pt-2 md:col-span-2 md:justify-start'>
+                            <FormLabel className='font-medium'>{t('channels.endpoints.realtime.clientEventsPerSecond')}</FormLabel>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type='button'
+                                  className='text-muted-foreground hover:text-foreground inline-flex items-center'
+                                  aria-label={t('channels.endpoints.realtime.clientEventsPerSecondHint')}
+                                >
+                                  <Info className='h-3.5 w-3.5' />
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent className='max-w-sm'>
+                                <p>{t('channels.endpoints.realtime.clientEventsPerSecondHint')}</p>
+                              </TooltipContent>
+                            </Tooltip>
+                          </div>
+                          <div className='space-y-1 md:col-span-6'>
+                            <Input
+                              type='number'
+                              min={256}
+                              max={4096}
+                              step={1}
+                              value={realtimeClientEventsPerSecond}
+                              placeholder={t('channels.endpoints.realtime.clientEventsPerSecondPlaceholder')}
+                              onChange={(event) => setRealtimeClientEventsPerSecond(event.target.value)}
+                            />
+                          </div>
+                        </FormItem>
+                      )}
+
                       <FormField
                         control={form.control}
                         name='tags'
@@ -3735,6 +4269,29 @@ export function ChannelsActionDialog({
                   </Button>
                 </div>
 
+                {modelCatalog?.version && (
+                  <p className='text-muted-foreground mb-2 text-xs'>
+                    {t('channels.messages.codexCatalogVersion', {
+                      version: modelCatalog.version.version,
+                      source: t(`channels.messages.codexCatalogVersionSources.${modelCatalog.version.source}`),
+                    })}
+                  </p>
+                )}
+                {modelCatalog?.provider === 'claudecode' && (
+                  <p role='status' data-testid='claude-catalog-source' className='text-muted-foreground mb-2 text-xs'>
+                    {modelCatalog.fallback
+                      ? t(`channels.messages.claudeCatalogFallback.${modelCatalog.fallbackReason ?? 'UNAVAILABLE'}`)
+                      : t('channels.messages.claudeCatalogLive', { count: fetchedModels.length })}
+                  </p>
+                )}
+                {modelCatalog?.provider === 'codex' && modelCatalog.fallback && (
+                  <p role='status' className='text-muted-foreground mb-2 text-xs'>
+                    {modelCatalog.skippedReason
+                      ? t(`channels.messages.codexCatalogFetchSkipped.${modelCatalog.skippedReason}`)
+                      : t('channels.messages.codexCatalogFetchFallback')}
+                  </p>
+                )}
+
                 {/* Search */}
                 <div className='relative mb-3'>
                   <Search className='text-muted-foreground absolute top-1/2 left-2 h-4 w-4 -translate-y-1/2' />
@@ -3775,6 +4332,9 @@ export function ChannelsActionDialog({
 
                 {/* Model List */}
                 <div ref={fetchedModelsParentRef} className='min-h-0 flex-1 overflow-auto pr-3'>
+                  {fetchedModels.length === 0 && (
+                    <p className='text-muted-foreground py-6 text-center text-xs'>{t('channels.dialogs.fetchModels.noModels')}</p>
+                  )}
                   <div
                     style={{
                       height: `${fetchedModelsVirtualizer.getTotalSize()}px`,
@@ -3786,6 +4346,40 @@ export function ChannelsActionDialog({
                       const model = filteredFetchedModels[virtualItem.index];
                       const isAdded = supportedModels.includes(model);
                       const isSelected = selectedFetchedModels.includes(model);
+                      const pricing = fetchedModelPrices[model];
+                      const perMillionLabel = t('channels.dialogs.fetchModels.perMillion');
+                      const summaryParts: string[] = [];
+                      const addPrice = (itemCode: string, label: string) => {
+                        const value = pricing?.items.find((item) => item.itemCode === itemCode)?.pricing.usagePerUnit;
+                        if (value !== null && value !== undefined) {
+                          summaryParts.push(`${label}: $${value}${perMillionLabel}`);
+                        }
+                      };
+                      addPrice('prompt_tokens', t('channels.dialogs.fetchModels.input'));
+                      addPrice('completion_tokens', t('channels.dialogs.fetchModels.output'));
+                      addPrice('prompt_cached_tokens', t('channels.dialogs.fetchModels.cacheRead'));
+                      const writeItem = pricing?.items.find((item) => item.itemCode === 'prompt_write_cached_tokens');
+                      const writeValue = writeItem?.pricing.usagePerUnit;
+                      const writeVariants = (writeItem?.promptWriteCacheVariants ?? [])
+                        .map((variant) => {
+                          const value = variant.pricing.usagePerUnit;
+                          if (value === null || value === undefined) return null;
+                          const label =
+                            variant.variantCode === 'five_min'
+                              ? t('channels.dialogs.fetchModels.fiveMin')
+                              : t('channels.dialogs.fetchModels.oneHour');
+                          return `${label}: $${value}${perMillionLabel}`;
+                        })
+                        .filter((variant): variant is string => variant !== null);
+                      if (writeValue !== null && writeValue !== undefined) {
+                        const variantsLabel = writeVariants.length > 0 ? ` (${writeVariants.join(', ')})` : '';
+                        summaryParts.push(
+                          `${t('channels.dialogs.fetchModels.cacheWrite')}: $${writeValue}${perMillionLabel}${variantsLabel}`
+                        );
+                      } else if (writeVariants.length > 0) {
+                        summaryParts.push(`${t('channels.dialogs.fetchModels.cacheWrite')}: ${writeVariants.join(', ')}`);
+                      }
+                      const pricingSummary = summaryParts.length > 0 ? summaryParts.join(' · ') : null;
                       return (
                         <div
                           key={virtualItem.key}
@@ -3802,9 +4396,12 @@ export function ChannelsActionDialog({
                             model={model}
                             isAdded={isAdded}
                             isSelected={isSelected}
+                            disabled={isAdded && modelCatalog?.fallback === true}
                             onToggle={() => toggleFetchedModelSelection(model)}
                             addedLabel={t('channels.dialogs.fields.supportedModels.added')}
                             willRemoveLabel={t('channels.dialogs.fields.supportedModels.willRemove')}
+                            pricingSummary={pricingSummary}
+                            noPricingLabel={t('channels.dialogs.fetchModels.noPricing')}
                           />
                         </div>
                       );
@@ -3830,8 +4427,9 @@ export function ChannelsActionDialog({
                     variant='outline'
                     className='flex-1'
                     size='sm'
+                    data-testid='clean-fetched-models'
                     onClick={removeDeprecatedModels}
-                    disabled={deprecatedModelsCount === 0}
+                    disabled={modelCatalog?.fallback || deprecatedModelsCount === 0}
                   >
                     <Trash2 className='mr-1 h-4 w-4' />
                     {t('channels.dialogs.buttons.removeDeprecated', { count: deprecatedModelsCount })}
@@ -3957,7 +4555,13 @@ export function ChannelsActionDialog({
                                     <Tooltip>
                                       <TooltipTrigger asChild>
                                         <span className='inline-flex'>
-                                          <Button type='button' variant='ghost' size='sm' className='text-muted-foreground h-7 w-7 p-0' disabled>
+                                          <Button
+                                            type='button'
+                                            variant='ghost'
+                                            size='sm'
+                                            className='text-muted-foreground h-7 w-7 p-0'
+                                            disabled
+                                          >
                                             <Ban className='h-4 w-4' />
                                           </Button>
                                         </span>
@@ -3972,7 +4576,13 @@ export function ChannelsActionDialog({
                                       onOpenChange={(isOpen) => setConfirmDisableKey(isOpen ? key : null)}
                                     >
                                       <PopoverTrigger asChild>
-                                        <Button type='button' variant='ghost' size='sm' className='text-orange-500 h-7 w-7 p-0' disabled={disableAPIKey.isPending || isFetchingDisabledKeys}>
+                                        <Button
+                                          type='button'
+                                          variant='ghost'
+                                          size='sm'
+                                          className='h-7 w-7 p-0 text-orange-500'
+                                          disabled={disableAPIKey.isPending || isFetchingDisabledKeys}
+                                        >
                                           <Ban className='h-4 w-4' />
                                         </Button>
                                       </PopoverTrigger>
@@ -4168,10 +4778,7 @@ export function ChannelsActionDialog({
                     size='sm'
                     className='mb-3 shrink-0'
                     onClick={() => {
-                      if (
-                        hasFormChanges ||
-                        localSettingsSnapshot !== initialLocalSettings.current
-                      ) {
+                      if (hasFormChanges || localSettingsSnapshot !== initialLocalSettings.current) {
                         setConfirmOpenModelMapping(true);
                       } else {
                         openModelMapping();
@@ -4181,8 +4788,16 @@ export function ChannelsActionDialog({
                     {t('channels.modelPreview.openSettings')}
                   </Button>
                 )}
-                {modelPreview.isUpdating && <p role='status' className='text-muted-foreground mb-2 text-xs'>{t('channels.modelPreview.loading')}</p>}
-                {modelPreview.isError && <p role='alert' className='text-destructive mb-2 text-xs'>{t('common.errors.loadFailed')}</p>}
+                {modelPreview.isUpdating && (
+                  <p role='status' className='text-muted-foreground mb-2 text-xs'>
+                    {t('channels.modelPreview.loading')}
+                  </p>
+                )}
+                {modelPreview.isError && (
+                  <p role='alert' className='text-destructive mb-2 text-xs'>
+                    {t('common.errors.loadFailed')}
+                  </p>
+                )}
 
                 {/* Model List */}
                 <div ref={supportedModelsParentRef} className='min-h-0 flex-1 overflow-auto pr-3'>
