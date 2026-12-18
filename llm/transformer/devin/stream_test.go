@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -246,4 +247,193 @@ func TestExecutor_ContentPolicyRetriesWithSystemInUser(t *testing.T) {
 	// Smoke-check Connect reader EOF on empty buffer.
 	_, eofErr := readConnectFrame(io.NopCloser(bytes.NewReader(nil)))
 	require.ErrorIs(t, eofErr, io.EOF)
+}
+
+func TestStream_ContentFilterModelIDNamespaceAndToolArgs(t *testing.T) {
+	// stop_reason == 11 -> content_filter; response Model must remain public ID.
+	events := []*httpclient.StreamEvent{
+		frameEvent(t, ChatFrame{
+			Text:       []byte("blocked"),
+			StopReason: lo.ToPtr(uint64(11)),
+			Usage:      []UsageRecord{{ModelUID: "gpt-6-3-astra-high", APIProvider: lo.ToPtr(ProviderChatGPTPlan)}},
+		}),
+		endEvent(nil),
+	}
+	resp, _, err := aggregateEvents(streamOptions{
+		model:      "gpt-6.3-astra",
+		strict:     true,
+		planBilled: true,
+	}, events)
+	require.NoError(t, err)
+	require.Equal(t, "gpt-6.3-astra", resp.Model)
+	require.Equal(t, "content_filter", lo.FromPtr(resp.Choices[0].FinishReason))
+
+	// Non-default namespace emits flat ns__name + Namespace; empty args emit "{}"; leading spaces trimmed; JSON heldText flushes before tool call.
+	toolEvents := []*httpclient.StreamEvent{
+		frameEvent(t, ChatFrame{Text: []byte(`{"note":"before tool"}`)}),
+		frameEvent(t, ChatFrame{ToolCalls: []ToolCallDelta{
+			{ID: "tc1", Name: "browser__open", Arguments: "   {\"url\":\"https://a\"}"},
+			{ID: "tc2", Name: "ping", Arguments: ""},
+		}}),
+		endEvent(nil),
+	}
+	tResp, _, err := aggregateEvents(streamOptions{
+		model:      "swe-2.1",
+		jsonOutput: true,
+		routes: map[string]ToolRouteKV{
+			"browser__open": {WireName: "browser__open", Name: "open", Namespace: "browser"},
+			"ping":          {WireName: "ping", Name: "ping"},
+		},
+	}, toolEvents)
+	require.NoError(t, err)
+	require.Equal(t, `{"note":"before tool"}`, lo.FromPtr(tResp.Choices[0].Message.Content.Content))
+	require.Len(t, tResp.Choices[0].Message.ToolCalls, 2)
+	require.Equal(t, "browser__open", tResp.Choices[0].Message.ToolCalls[0].Function.Name)
+	require.Equal(t, "browser", tResp.Choices[0].Message.ToolCalls[0].Function.Namespace)
+	require.Equal(t, `{"url":"https://a"}`, tResp.Choices[0].Message.ToolCalls[0].Function.Arguments)
+	require.Equal(t, "ping", tResp.Choices[0].Message.ToolCalls[1].Function.Name)
+	require.Equal(t, "{}", tResp.Choices[0].Message.ToolCalls[1].Function.Arguments)
+
+	// Custom tool unwrap parity.
+	require.Equal(t, "", unwrapCustomInput("{}"))
+	require.Equal(t, "42", unwrapCustomInput(`{"input":42}`))
+	require.Equal(t, "plain", unwrapCustomInput(`"plain"`))
+	require.Equal(t, "hello", unwrapCustomInput(`{"input":"hello"}`))
+}
+
+func TestExecutor_DoStreamContentPolicyRetryAndIsPaused(t *testing.T) {
+	state := NewSessionState()
+	paused := false
+	tr, err := NewOutboundTransformerWithConfig(&Config{
+		APIKeyProvider: auth.NewStaticKeyProvider("devin-session-token$abc"),
+		SessionState:   state,
+		IsPaused:       func() bool { return paused },
+	})
+	require.NoError(t, err)
+	devinTr := tr.(*OutboundTransformer)
+	req, err := devinTr.TransformRequest(context.Background(), &llm.Request{
+		Model:  "gpt-6.3-astra",
+		Stream: lo.ToPtr(true),
+		Messages: []llm.Message{
+			{Role: "system", Content: llm.MessageContent{Content: lo.ToPtr("SYSTEM RULES")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hello")}},
+		},
+	})
+	require.NoError(t, err)
+
+	fake := &fakeDevinExecutor{}
+	exec := devinTr.CustomizeExecutor(fake)
+
+	stream, err := exec.DoStream(context.Background(), req)
+	require.NoError(t, err)
+	var text string
+	for stream.Next() {
+		ev := stream.Current()
+		if ev.Type == eventTypeFrame {
+			var f ChatFrame
+			require.NoError(t, json.Unmarshal(ev.Data, &f))
+			text += string(f.Text)
+		}
+	}
+	require.NoError(t, stream.Err())
+	require.Equal(t, "retried ok", text)
+	require.Equal(t, 2, fake.calls)
+	require.Equal(t, ".", string(findBytesField(fake.reqs[1].Body[5:], 2)))
+
+	var cr ChatRequest
+	require.NoError(t, json.Unmarshal(req.Body, &cr))
+	require.True(t, state.SystemInUser(cr.PolicyKey))
+
+	// When IsPaused() returns true, both Do and DoStream return 503 devin_plan_fallback without calling upstream.
+	paused = true
+	_, doErr := exec.Do(context.Background(), req)
+	var respErr *llm.ResponseError
+	require.ErrorAs(t, doErr, &respErr)
+	require.Equal(t, http.StatusServiceUnavailable, respErr.StatusCode)
+	require.Equal(t, FallbackErrorCode, respErr.Detail.Code)
+
+	_, streamErr := exec.DoStream(context.Background(), req)
+	require.ErrorAs(t, streamErr, &respErr)
+	require.Equal(t, http.StatusServiceUnavailable, respErr.StatusCode)
+	require.Equal(t, 2, fake.calls)
+}
+
+func TestExecutor_VerifyTokenAndAccountPauseCallbacks(t *testing.T) {
+	var mode string
+	var statusHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, UserStatusPath, r.URL.Path)
+		statusHits++
+		switch mode {
+		case "valid":
+			// Build minimal protobuf UserStatus: field 1 (user_status) -> field 13 (plan_status) -> field 1 (plan_info) -> field 2 (plan_name = "Teams").
+			planInfo := appendStringField(nil, 2, "Teams")
+			planStatus := appendBytesField(nil, 1, planInfo)
+			userStatus := appendBytesField(nil, 13, planStatus)
+			_, _ = w.Write(appendBytesField(nil, 1, userStatus))
+		case "empty200":
+			w.WriteHeader(http.StatusOK)
+		case "json_unauth":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":"unauthenticated","message":"expired"}`))
+		case "401":
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+
+	var checks []TokenCheckResult
+	var seenStatuses []UserStatus
+	var pauses []ClassifiedError
+
+	tr, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:        srv.URL,
+		APIKeyProvider: auth.NewStaticKeyProvider("devin-session-token$xyz"),
+		HTTPClient:     httpclient.NewHttpClient(),
+		OnTokenVerified: func(_ context.Context, r TokenCheckResult, _ error) {
+			checks = append(checks, r)
+		},
+		OnUserStatus: func(_ context.Context, st UserStatus) {
+			seenStatuses = append(seenStatuses, st)
+		},
+		OnAccountPause: func(_ context.Context, ce ClassifiedError) {
+			pauses = append(pauses, ce)
+		},
+	})
+	require.NoError(t, err)
+	devinTr := tr.(*OutboundTransformer)
+	exec := devinTr.CustomizeExecutor(&fakeDevinExecutor{}).(*devinExecutor)
+
+	mode = "valid"
+	exec.verifyToken(context.Background())
+	mode = "empty200"
+	exec.verifyToken(context.Background())
+	mode = "json_unauth"
+	exec.verifyToken(context.Background())
+	mode = "401"
+	exec.verifyToken(context.Background())
+
+	require.Equal(t, 4, statusHits)
+	require.Equal(t, []TokenCheckResult{TokenCheckValid, TokenCheckUnknown, TokenCheckInvalid, TokenCheckInvalid}, checks)
+	require.Len(t, seenStatuses, 1)
+	require.Equal(t, "Teams", seenStatuses[0].Plan)
+
+	// HTTP 403 triggers OnAccountPause.
+	exec.handleHTTPError(context.Background(), &httpclient.Error{StatusCode: http.StatusForbidden, Body: []byte("forbidden")}, 0)
+	require.Len(t, pauses, 1)
+	require.Equal(t, PauseReasonAccountAccess, pauses[0].PauseReason)
+
+	// End-stream quota error triggers OnAccountPause as well.
+	_, _, err = aggregateEvents(streamOptions{
+		model:          "swe-2.1",
+		onAccountPause: func(ce ClassifiedError) { pauses = append(pauses, ce) },
+	}, []*httpclient.StreamEvent{
+		endEvent(&endStreamError{Code: "failed_precondition", Message: "weekly quota exhausted"}),
+	})
+	require.Error(t, err)
+	require.Len(t, pauses, 2)
+	require.Equal(t, PauseReasonDevinQuota, pauses[1].PauseReason)
+	require.NotNil(t, pauses[1].Pause)
+	require.True(t, pauses[1].Pause.UntilReset)
+	require.True(t, pauses[1].Pause.WeeklyReset)
 }

@@ -38,6 +38,10 @@ const (
 	devinQuotaRequestTimeout = 15 * time.Second
 	devinOrgCacheMaxEntries  = 1024
 	devinMaxResetEpochMillis = 1e15
+	// devinStrictPlanUsageCap mirrors Mistral PAYG capping: in strict ChatGPT-plan mode,
+	// Devin web credits are display-only and must not cause default REMOVE_ON_EXHAUSTED
+	// routing to evict a channel whose linked ChatGPT plan still serves requests.
+	devinStrictPlanUsageCap = 0.999
 )
 
 var (
@@ -131,7 +135,8 @@ func (c *DevinQuotaChecker) CheckQuota(ctx context.Context, ch *ent.Channel) (Qu
 		onDemandBody = body
 	}
 
-	return parseDevinQuota(quotaBody, onDemandBody)
+	strictMode := ch.Settings == nil || ch.Settings.Devin == nil || ch.Settings.Devin.FallbackMode != "lenient"
+	return parseDevinQuota(quotaBody, onDemandBody, strictMode)
 }
 
 func (c *DevinQuotaChecker) resolveOrgID(ctx context.Context, hc *httpclient.HttpClient, baseURL, token string) (string, error) {
@@ -225,7 +230,7 @@ func devinGetJSON(ctx context.Context, hc *httpclient.HttpClient, requestURL, to
 	return resp.StatusCode, resp.Body, nil
 }
 
-func parseDevinQuota(quotaBody, onDemandBody []byte) (QuotaData, error) {
+func parseDevinQuota(quotaBody, onDemandBody []byte, strictPlanOnly bool) (QuotaData, error) {
 	var quota map[string]any
 	if err := json.Unmarshal(quotaBody, &quota); err != nil || quota == nil {
 		if err != nil {
@@ -242,8 +247,12 @@ func parseDevinQuota(quotaBody, onDemandBody []byte) (QuotaData, error) {
 	var nextResetAt *time.Time
 
 	addWindow := func(window string, winLen time.Duration, pct float64, resetAt *time.Time) {
-		ratio := pct / 100.0
-		status := devinWindowStatus(ratio)
+		realRatio := pct / 100.0
+		usageRatio := realRatio
+		status := devinWindowStatus(realRatio, strictPlanOnly)
+		if strictPlanOnly && usageRatio >= 1.0 {
+			usageRatio = devinStrictPlanUsageCap
+		}
 		if statusRank[status] > statusRank[overall] {
 			overall = status
 		}
@@ -254,7 +263,7 @@ func parseDevinQuota(quotaBody, onDemandBody []byte) (QuotaData, error) {
 		limits = append(limits, QuotaLimitStatus{
 			Type:        QuotaLimitTypeSubscriptionCycle,
 			Status:      status,
-			UsageRatio:  ratio,
+			UsageRatio:  usageRatio,
 			Ready:       IsReadyStatus(status),
 			NextResetAt: resetAt,
 		}.WithWindow(window, winLen))
@@ -317,8 +326,8 @@ func parseDevinQuota(quotaBody, onDemandBody []byte) (QuotaData, error) {
 	}), nil
 }
 
-func devinWindowStatus(ratio float64) string {
-	if ratio >= 1.0 {
+func devinWindowStatus(ratio float64, strictPlanOnly bool) string {
+	if !strictPlanOnly && ratio >= 1.0 {
 		return "exhausted"
 	}
 	if ratio >= WarningThresholdRatio {

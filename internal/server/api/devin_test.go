@@ -10,9 +10,20 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
+	"github.com/looplj/axonhub/internal/contexts"
+	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/pkg/xcache"
+	"github.com/looplj/axonhub/internal/scopes"
 	"github.com/looplj/axonhub/llm/httpclient"
 )
+
+func withUserScopes(req *http.Request, userScopes ...scopes.ScopeSlug) *http.Request {
+	raw := make([]string, len(userScopes))
+	for i, s := range userScopes {
+		raw[i] = string(s)
+	}
+	return req.WithContext(contexts.WithUser(req.Context(), &ent.User{Scopes: raw}))
+}
 
 func TestDevinPKCEChallenge_RFC7636Vector(t *testing.T) {
 	const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -121,7 +132,7 @@ func TestDevinHandlers_PKCEStartAndExchange(t *testing.T) {
 	r.POST("/admin/devin/oauth/exchange", h.Exchange)
 
 	startW := httptest.NewRecorder()
-	r.ServeHTTP(startW, httptest.NewRequest(http.MethodPost, "/admin/devin/oauth/start", bytes.NewReader([]byte(`{}`))))
+	r.ServeHTTP(startW, withUserScopes(httptest.NewRequest(http.MethodPost, "/admin/devin/oauth/start", bytes.NewReader([]byte(`{}`))), scopes.ScopeWriteChannels))
 	require.Equal(t, http.StatusOK, startW.Code)
 	var startResp struct {
 		SessionID string `json:"session_id"`
@@ -136,7 +147,7 @@ func TestDevinHandlers_PKCEStartAndExchange(t *testing.T) {
 		"input":      "auth-code-1",
 	})
 	exW := httptest.NewRecorder()
-	r.ServeHTTP(exW, httptest.NewRequest(http.MethodPost, "/admin/devin/oauth/exchange", bytes.NewReader(exBody)))
+	r.ServeHTTP(exW, withUserScopes(httptest.NewRequest(http.MethodPost, "/admin/devin/oauth/exchange", bytes.NewReader(exBody)), scopes.ScopeWriteChannels))
 	require.Equal(t, http.StatusOK, exW.Code)
 	var exResp struct {
 		Token    string `json:"token"`
@@ -150,6 +161,52 @@ func TestDevinHandlers_PKCEStartAndExchange(t *testing.T) {
 
 	// Reusing the same session must fail because the entry was deleted after exchange.
 	exW2 := httptest.NewRecorder()
-	r.ServeHTTP(exW2, httptest.NewRequest(http.MethodPost, "/admin/devin/oauth/exchange", bytes.NewReader(exBody)))
+	r.ServeHTTP(exW2, withUserScopes(httptest.NewRequest(http.MethodPost, "/admin/devin/oauth/exchange", bytes.NewReader(exBody)), scopes.ScopeWriteChannels))
 	require.Equal(t, http.StatusBadRequest, exW2.Code)
+}
+
+func TestDevinHandlers_ScopeEnforcementAndGUIDParsing(t *testing.T) {
+	// Channel ID parser accepts both integer IDs and Relay Channel GUIDs.
+	id, err := parseDevinChannelID("42")
+	require.NoError(t, err)
+	require.Equal(t, 42, id)
+
+	guidID, err := parseDevinChannelID("gid://axonhub/Channel/42")
+	require.NoError(t, err)
+	require.Equal(t, 42, guidID)
+
+	_, err = parseDevinChannelID("0")
+	require.Error(t, err)
+	_, err = parseDevinChannelID("not-an-id")
+	require.Error(t, err)
+	_, err = parseDevinChannelID("gid://axonhub/User/42")
+	require.Error(t, err)
+
+	gin.SetMode(gin.TestMode)
+	h := NewDevinHandlers(DevinHandlersParams{
+		CacheConfig: xcache.Config{Mode: xcache.ModeMemory},
+		HttpClient:  httpclient.NewHttpClient(),
+	})
+	r := gin.New()
+	r.POST("/admin/devin/oauth/start", h.StartOAuth)
+	r.POST("/admin/devin/oauth/exchange", h.Exchange)
+	r.GET("/admin/devin/channels/:id/status", h.GetChannelStatus)
+	r.POST("/admin/devin/channels/:id/pause", h.PauseChannel)
+
+	// Read-only user is rejected on write endpoints.
+	for _, tc := range []struct {
+		method string
+		path   string
+		scope  scopes.ScopeSlug
+	}{
+		{http.MethodPost, "/admin/devin/oauth/start", scopes.ScopeReadChannels},
+		{http.MethodPost, "/admin/devin/oauth/exchange", scopes.ScopeReadChannels},
+		{http.MethodPost, "/admin/devin/channels/1/pause", scopes.ScopeReadChannels},
+		{http.MethodGet, "/admin/devin/channels/1/status", scopes.ScopeReadAPIKeys},
+	} {
+		w := httptest.NewRecorder()
+		req := withUserScopes(httptest.NewRequest(tc.method, tc.path, bytes.NewReader([]byte(`{}`))), tc.scope)
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusForbidden, w.Code, "%s %s should require proper channel scope", tc.method, tc.path)
+	}
 }

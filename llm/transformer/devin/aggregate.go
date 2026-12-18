@@ -56,7 +56,7 @@ func aggregateEvents(opts streamOptions, events []*httpclient.StreamEvent) (*llm
 						reasoningSignature = choice.Delta.ReasoningSignature
 					}
 					if len(choice.Delta.ReasoningItems) > 0 {
-						reasoningItems = choice.Delta.ReasoningItems
+						reasoningItems = append(reasoningItems, choice.Delta.ReasoningItems...)
 					}
 					toolCalls = mergeAggregatedToolCalls(toolCalls, choice.Delta.ToolCalls)
 				}

@@ -4,15 +4,34 @@
 //   frontend/src/features/channels/components/devin-auth-panel.tsx
 //   frontend/src/features/channels/hooks/use-oauth-flow.ts
 import { apiRequest } from '@/lib/api-client';
+import { extractNumberID } from '@/lib/utils';
 import type { ProxyConfig } from '../hooks/use-oauth-flow';
+
+const channelSegment = (channelId: string) => encodeURIComponent(extractNumberID(channelId) || channelId);
+
+export type DevinGPTUsage = {
+  requests: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  creditsMilli: number;
+};
 
 export type DevinRuntimeSnapshot = {
   pausedUntil?: string;
   pauseReason?: string;
+  plan?: string;
+  chatgptPlanStatus?: string;
   chatgptPlan: number;
   devinCredits: number;
   otherProvider: number;
+  unknownProvider?: number;
+  devinModels?: number;
   aborted: number;
+  failures?: number;
+  lastError?: string;
+  lastErrorAt?: string;
   lastProvider: number;
   lastAt?: string;
   lastFallbackAt?: string;
@@ -22,6 +41,7 @@ export type DevinRuntimeSnapshot = {
   gptCacheWriteTokens: number;
   gptOutputTokens: number;
   gptCreditsMilli: number;
+  gptToday?: DevinGPTUsage;
   gptSinceAt?: string;
 };
 
@@ -60,15 +80,16 @@ export async function devinOAuthExchange(input: {
   });
 }
 
-export async function getDevinChannelStatus(channelId: string): Promise<DevinChannelStatus> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/status`, {
+export async function getDevinChannelStatus(channelId: string, refresh = false): Promise<DevinChannelStatus> {
+  const query = refresh ? '?refresh=1' : '';
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/status${query}`, {
     method: 'GET',
     requireAuth: true,
   });
 }
 
 export async function pauseDevinChannel(channelId: string, minutes?: number): Promise<{ ok: boolean; paused_until: string }> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/pause`, {
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/pause`, {
     method: 'POST',
     body: minutes ? { minutes } : {},
     requireAuth: true,
@@ -76,7 +97,7 @@ export async function pauseDevinChannel(channelId: string, minutes?: number): Pr
 }
 
 export async function resumeDevinChannel(channelId: string): Promise<{ ok: boolean }> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/resume`, {
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/resume`, {
     method: 'POST',
     body: {},
     requireAuth: true,
@@ -84,7 +105,7 @@ export async function resumeDevinChannel(channelId: string): Promise<{ ok: boole
 }
 
 export async function devinChatGPTVerifyStart(channelId: string): Promise<{ auth_url: string; expires_at_ms: number }> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/chatgpt/verify/start`, {
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/chatgpt/verify/start`, {
     method: 'POST',
     body: {},
     requireAuth: true,
@@ -95,7 +116,7 @@ export async function devinChatGPTVerifyFinish(
   channelId: string,
   pasted: string
 ): Promise<{ verified: boolean; verified_until_ms: number }> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/chatgpt/verify/finish`, {
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/chatgpt/verify/finish`, {
     method: 'POST',
     body: { pasted },
     requireAuth: true,
@@ -103,7 +124,7 @@ export async function devinChatGPTVerifyFinish(
 }
 
 export async function devinChatGPTLinkStart(channelId: string): Promise<{ auth_url: string; expires_at_ms: number }> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/chatgpt/link/start`, {
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/chatgpt/link/start`, {
     method: 'POST',
     body: {},
     requireAuth: true,
@@ -114,7 +135,7 @@ export async function devinChatGPTLinkFinish(
   channelId: string,
   pasted: string
 ): Promise<{ linked: boolean; email?: string; sharing?: DevinSharingStatus }> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/chatgpt/link/finish`, {
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/chatgpt/link/finish`, {
     method: 'POST',
     body: { pasted },
     requireAuth: true,
@@ -122,14 +143,14 @@ export async function devinChatGPTLinkFinish(
 }
 
 export async function getDevinChatGPTSharing(channelId: string): Promise<DevinSharingStatus> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/chatgpt/sharing`, {
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/chatgpt/sharing`, {
     method: 'GET',
     requireAuth: true,
   });
 }
 
 export async function setDevinChatGPTSharing(channelId: string, enabled: boolean): Promise<{ ok: boolean; sharing: DevinSharingStatus }> {
-  return apiRequest(`/admin/devin/channels/${encodeURIComponent(channelId)}/chatgpt/sharing`, {
+  return apiRequest(`/admin/devin/channels/${channelSegment(channelId)}/chatgpt/sharing`, {
     method: 'POST',
     body: { enabled },
     requireAuth: true,

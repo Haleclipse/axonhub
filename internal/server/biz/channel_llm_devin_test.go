@@ -117,5 +117,76 @@ func TestDevinRuntimePauseFallbackAndTokenChecks(t *testing.T) {
 	require.Equal(t, uint64(500_000), snap.GPTCacheReadTokens)
 	require.Equal(t, uint64(100_000), snap.GPTOutputTokens)
 	require.Equal(t, devin.EstimateCreditsMilli("gpt-6.3-astra", 1_000_000, 500_000, 100_000), snap.GPTCreditsMilli)
+	require.Equal(t, int64(1), snap.GPTToday.Requests)
+	require.Equal(t, snap.GPTCreditsMilli, snap.GPTToday.CreditsMilli)
 	require.NotNil(t, snap.GPTSinceAt)
+
+	// Lenient fallback (Aborted == false) pauses without double-counting DevinCredits (counted in recordDevinReply).
+	recordDevinFallback(channelID, devin.FallbackEvent{
+		APIProvider: devin.ProviderDevinCredits,
+		Cooldown:    5 * time.Minute,
+		Aborted:     false,
+	})
+	snap = GetDevinRuntimeSnapshot(channelID)
+	require.Equal(t, int64(1), snap.DevinCredits)
+	require.Equal(t, int64(1), snap.Aborted)
+
+	recordDevinReply(channelID, devin.ReplyEvent{
+		Model:        "gpt-6.3-astra",
+		PlanBilled:   true,
+		ProviderSeen: true,
+		APIProvider:  devin.ProviderDevinCredits,
+	})
+	recordDevinReply(channelID, devin.ReplyEvent{
+		Model:        "swe-2.1",
+		PlanBilled:   false,
+		ProviderSeen: true,
+		APIProvider:  devin.ProviderDevinCredits,
+	})
+	recordDevinReply(channelID, devin.ReplyEvent{
+		Model:        "gpt-6.3-astra",
+		PlanBilled:   true,
+		ProviderSeen: false,
+	})
+	snap = GetDevinRuntimeSnapshot(channelID)
+	require.Equal(t, int64(2), snap.DevinCredits)
+	require.Equal(t, int64(1), snap.DevinModels)
+	require.Equal(t, int64(1), snap.UnknownProvider)
+
+	// UserStatus caches plan/reset times; UntilReset account pause uses cached reset within 8d horizon.
+	ClearDevinRuntimePause(channelID)
+	beforeFailures := GetDevinRuntimeSnapshot(channelID).Failures
+	dailyReset := uint64(time.Now().Add(4 * time.Hour).Unix())
+	RecordDevinUserStatus(channelID, devin.UserStatus{
+		Plan:              "Teams",
+		ChatGPTPlanStatus: "active",
+		DailyResetAt:      &dailyReset,
+	})
+	recordDevinAccountPause(channelID, devin.ClassifiedError{
+		Kind:        devin.FailureRateLimited,
+		Message:     "quota exhausted",
+		PauseReason: devin.PauseReasonDevinQuota,
+		Pause:       &devin.PauseSpec{UntilReset: true, ResetFallback: 30 * time.Minute},
+	})
+	snap = GetDevinRuntimeSnapshot(channelID)
+	require.Equal(t, "Teams", snap.Plan)
+	require.Equal(t, "active", snap.ChatGPTPlanStatus)
+	require.Equal(t, string(devin.PauseReasonDevinQuota), snap.PauseReason)
+	require.NotNil(t, snap.PausedUntil)
+	require.WithinDuration(t, time.Unix(int64(dailyReset), 0), *snap.PausedUntil, 2*time.Second)
+	require.Equal(t, beforeFailures+1, snap.Failures)
+	require.Equal(t, "quota exhausted", snap.LastError)
+
+	// Fixed-duration AccountAccess pause overrides with 30m window once previous pause is cleared.
+	ClearDevinRuntimePause(channelID)
+	recordDevinAccountPause(channelID, devin.ClassifiedError{
+		Kind:        devin.FailureRateLimited,
+		Message:     "HTTP 403",
+		PauseReason: devin.PauseReasonAccountAccess,
+		Pause:       &devin.PauseSpec{Duration: 30 * time.Minute},
+	})
+	snap = GetDevinRuntimeSnapshot(channelID)
+	require.Equal(t, string(devin.PauseReasonAccountAccess), snap.PauseReason)
+	require.WithinDuration(t, time.Now().Add(30*time.Minute), *snap.PausedUntil, 5*time.Second)
+	require.Equal(t, beforeFailures+2, snap.Failures)
 }

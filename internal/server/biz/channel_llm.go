@@ -1624,7 +1624,7 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 
 		return ch, nil
 	case channel.TypeDevin:
-		transformer, err := buildDevinOutbound(ch, c.BaseURL)
+		transformer, err := buildDevinOutbound(ch, c.BaseURL, httpClient)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create outbound transformer: %w", err)
 		}

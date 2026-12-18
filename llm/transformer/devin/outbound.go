@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,10 +52,18 @@ type Config struct {
 	FallbackCooldown time.Duration
 	APIKeyProvider   auth.APIKeyProvider
 	SessionState     *SessionState
+	// HTTPClient is used for GetUserStatus 401 double-check so proxy and redirect policies apply.
+	HTTPClient *httpclient.HttpClient
+	// IsPaused reports whether this channel is currently paused; checked before dispatching upstream.
+	IsPaused func() bool
 	// OnFallback is invoked when a gpt-* reply reports api_provider != 87.
 	OnFallback func(ctx context.Context, ev FallbackEvent)
+	// OnAccountPause is invoked when upstream returns an account-level pause error (quota / 403 / 402).
+	OnAccountPause func(ctx context.Context, classified ClassifiedError)
 	// OnTokenVerified is invoked after GetUserStatus double-checks a chat 401/unauthenticated.
 	OnTokenVerified func(ctx context.Context, result TokenCheckResult, err error)
+	// OnUserStatus is invoked whenever GetUserStatus returns a valid UserStatus (plan/reset timestamps).
+	OnUserStatus func(ctx context.Context, status UserStatus)
 	// OnReply is invoked when a reply finishes with usage and api_provider metrics.
 	OnReply func(ctx context.Context, ev ReplyEvent)
 }
@@ -69,8 +78,12 @@ type OutboundTransformer struct {
 	fallbackCooldown time.Duration
 	apiKeyProvider   auth.APIKeyProvider
 	state            *SessionState
+	httpClient       *httpclient.HttpClient
+	isPaused         func() bool
 	onFallback       func(ctx context.Context, ev FallbackEvent)
+	onAccountPause   func(ctx context.Context, classified ClassifiedError)
 	onTokenVerified  func(ctx context.Context, result TokenCheckResult, err error)
+	onUserStatus     func(ctx context.Context, status UserStatus)
 	onReply          func(ctx context.Context, ev ReplyEvent)
 }
 
@@ -119,8 +132,12 @@ func NewOutboundTransformerWithConfig(cfg *Config) (transformer.Outbound, error)
 		fallbackCooldown: cooldown,
 		apiKeyProvider:   cfg.APIKeyProvider,
 		state:            state,
+		httpClient:       cfg.HTTPClient,
+		isPaused:         cfg.IsPaused,
 		onFallback:       cfg.OnFallback,
+		onAccountPause:   cfg.OnAccountPause,
 		onTokenVerified:  cfg.OnTokenVerified,
+		onUserStatus:     cfg.OnUserStatus,
 		onReply:          cfg.OnReply,
 	}, nil
 }
@@ -209,6 +226,11 @@ func (t *OutboundTransformer) streamOptionsFromBody(ctx context.Context, body []
 			(&devinExecutor{transformer: t}).verifyToken(ctx)
 		}
 	}
+	if t.onAccountPause != nil {
+		opts.onAccountPause = func(classified ClassifiedError) {
+			t.onAccountPause(ctx, classified)
+		}
+	}
 	if t.onReply != nil {
 		opts.onReply = func(ev ReplyEvent) {
 			t.onReply(ctx, ev)
@@ -261,6 +283,8 @@ func (t *OutboundTransformer) TransformError(ctx context.Context, httpErr *httpc
 	classified := ClassifyHTTP(httpErr.StatusCode, httpErr.Body, 0, ParseRetryAfter(httpErr.Headers))
 	if classified.TokenSuspect && t.onTokenVerified != nil {
 		(&devinExecutor{transformer: t}).verifyToken(ctx)
+	} else if classified.Pause != nil && t.onAccountPause != nil {
+		t.onAccountPause(ctx, classified)
 	}
 	return classified.ToResponseError()
 }
@@ -274,9 +298,31 @@ type devinExecutor struct {
 	base        pipeline.Executor
 }
 
+func (e *devinExecutor) pausedError() *llm.ResponseError {
+	return &llm.ResponseError{
+		StatusCode: http.StatusServiceUnavailable,
+		Detail: llm.ErrorDetail{
+			Message: "This upstream account is paused (plan fallback, quota, access or token problem)",
+			Type:    string(FailureUnavailable),
+			Code:    FallbackErrorCode,
+		},
+	}
+}
+
+func (e *devinExecutor) handleHTTPError(ctx context.Context, httpErr *httpclient.Error, protoLen int) *llm.ResponseError {
+	classified := ClassifyHTTP(httpErr.StatusCode, httpErr.Body, protoLen, ParseRetryAfter(httpErr.Headers))
+	if classified.TokenSuspect {
+		e.verifyTokenAsync(ctx, httpErr)
+	} else if classified.Pause != nil && e.transformer.onAccountPause != nil {
+		e.transformer.onAccountPause(ctx, classified)
+	}
+	return classified.ToResponseError()
+}
+
 func (e *devinExecutor) prepareWireRequest(ctx context.Context, req *httpclient.Request, chatReq *ChatRequest, moveSystem bool) (*httpclient.Request, int) {
 	token := strings.TrimSpace(e.transformer.apiKeyProvider.Get(ctx))
 	cloneReq := *chatReq
+	cloneReq.Prompts = slices.Clone(chatReq.Prompts)
 	if moveSystem {
 		cloneReq.MoveSystemIntoUser()
 	}
@@ -311,6 +357,9 @@ func (e *devinExecutor) prepareWireRequest(ctx context.Context, req *httpclient.
 }
 
 func (e *devinExecutor) DoStream(ctx context.Context, req *httpclient.Request) (streams.Stream[*httpclient.StreamEvent], error) {
+	if e.transformer.isPaused != nil && e.transformer.isPaused() {
+		return nil, e.pausedError()
+	}
 	opts, chatReq, err := e.transformer.streamOptionsFromBody(ctx, req.Body, 0)
 	if err != nil {
 		return nil, err
@@ -324,18 +373,105 @@ func (e *devinExecutor) DoStream(ctx context.Context, req *httpclient.Request) (
 	if err != nil {
 		var httpErr *httpclient.Error
 		if errors.As(err, &httpErr) {
-			classified := ClassifyHTTP(httpErr.StatusCode, httpErr.Body, protoLen, ParseRetryAfter(httpErr.Headers))
-			if classified.TokenSuspect {
-				e.verifyTokenAsync(ctx, httpErr)
-			}
-			return nil, classified.ToResponseError()
+			return nil, e.handleHTTPError(ctx, httpErr, protoLen)
 		}
 		return nil, err
 	}
-	return stream, nil
+	if alreadyMoved || chatReq.SystemPrompt == "" {
+		return stream, nil
+	}
+	return &devinContentPolicyRetryStream{
+		ctx:       ctx,
+		executor:  e,
+		origReq:   req,
+		chatReq:   chatReq,
+		policyKey: chatReq.PolicyKey,
+		inner:     stream,
+	}, nil
+}
+
+// devinContentPolicyRetryStream transparently retries a streaming GetChatMessage once
+// with system_prompt moved into the first user message when Devin rejects the system prompt
+// with permission_denied + "content policy" before any output has been produced.
+type devinContentPolicyRetryStream struct {
+	ctx           context.Context
+	executor      *devinExecutor
+	origReq       *httpclient.Request
+	chatReq       *ChatRequest
+	policyKey     string
+	inner         streams.Stream[*httpclient.StreamEvent]
+	current       *httpclient.StreamEvent
+	err           error
+	retried       bool
+	hasOutput     bool
+	markOnSuccess bool
+	closed        bool
+}
+
+func (s *devinContentPolicyRetryStream) Next() bool {
+	if s.err != nil || s.closed {
+		return false
+	}
+	for {
+		if !s.inner.Next() {
+			s.err = s.inner.Err()
+			return false
+		}
+		ev := s.inner.Current()
+		if ev != nil && ev.Type == eventTypeFrame {
+			var frame ChatFrame
+			if json.Unmarshal(ev.Data, &frame) == nil {
+				if len(frame.Text) > 0 || len(frame.Thinking) > 0 || len(frame.Signature) > 0 || len(frame.ToolCalls) > 0 {
+					s.hasOutput = true
+				}
+			}
+		}
+		if ev != nil && ev.Type == eventTypeEndStream {
+			var endErr endStreamError
+			if json.Unmarshal(ev.Data, &endErr) == nil && endErr.Code != "" {
+				if !s.retried && !s.hasOutput && endErr.Code == "permission_denied" &&
+					strings.Contains(strings.ToLower(endErr.Message), "content policy") {
+					s.retried = true
+					_ = s.inner.Close()
+					wireReq2, protoLen2 := s.executor.prepareWireRequest(s.ctx, s.origReq, s.chatReq, true)
+					stream2, err2 := s.executor.base.DoStream(s.ctx, wireReq2)
+					if err2 != nil {
+						var httpErr *httpclient.Error
+						if errors.As(err2, &httpErr) {
+							s.err = s.executor.handleHTTPError(s.ctx, httpErr, protoLen2)
+							return false
+						}
+						s.err = err2
+						return false
+					}
+					s.inner = stream2
+					s.markOnSuccess = true
+					continue
+				}
+			} else if s.markOnSuccess {
+				s.executor.transformer.state.MarkSystemInUser(s.policyKey)
+				s.markOnSuccess = false
+			}
+		}
+		s.current = ev
+		return true
+	}
+}
+
+func (s *devinContentPolicyRetryStream) Current() *httpclient.StreamEvent { return s.current }
+func (s *devinContentPolicyRetryStream) Err() error                       { return s.err }
+func (s *devinContentPolicyRetryStream) Close() error {
+	s.closed = true
+	if s.inner != nil {
+		return s.inner.Close()
+	}
+	return nil
 }
 
 func (e *devinExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error) {
+	if e.transformer.isPaused != nil && e.transformer.isPaused() {
+		return nil, e.pausedError()
+	}
 	opts, chatReq, err := e.transformer.streamOptionsFromBody(ctx, req.Body, 0)
 	if err != nil {
 		return nil, err
@@ -347,11 +483,7 @@ func (e *devinExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpc
 		if err != nil {
 			var httpErr *httpclient.Error
 			if errors.As(err, &httpErr) {
-				classified := ClassifyHTTP(httpErr.StatusCode, httpErr.Body, protoLen, ParseRetryAfter(httpErr.Headers))
-				if classified.TokenSuspect {
-					e.verifyTokenAsync(ctx, httpErr)
-				}
-				return nil, protoLen, classified.ToResponseError()
+				return nil, protoLen, e.handleHTTPError(ctx, httpErr, protoLen)
 			}
 			return nil, protoLen, err
 		}
@@ -381,13 +513,17 @@ func (e *devinExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpc
 		if !alreadyMoved && errors.As(aggErr, &respErr) && respErr.Detail.Code == "permission_denied" &&
 			strings.Contains(strings.ToLower(respErr.Detail.Message), "content policy") {
 			events2, protoLen2, err2 := runOnce(true)
-			if err2 == nil {
-				opts.requestBytes = protoLen2
-				if resp2, _, aggErr2 := aggregateEvents(opts, events2); aggErr2 == nil {
-					e.transformer.state.MarkSystemInUser(chatReq.PolicyKey)
-					resp = resp2
-					aggErr = nil
-				}
+			if err2 != nil {
+				return nil, err2
+			}
+			opts.requestBytes = protoLen2
+			resp2, _, aggErr2 := aggregateEvents(opts, events2)
+			if aggErr2 == nil {
+				e.transformer.state.MarkSystemInUser(chatReq.PolicyKey)
+				resp = resp2
+				aggErr = nil
+			} else {
+				aggErr = aggErr2
 			}
 		}
 	}
@@ -420,12 +556,23 @@ func (e *devinExecutor) verifyToken(ctx context.Context) {
 		return
 	}
 	token := strings.TrimSpace(e.transformer.apiKeyProvider.Get(ctx))
-	_, statusCode, err := FetchUserStatus(ctx, nil, e.transformer.baseURL, token, e.transformer.clientVersion, e.transformer.accountKey(token))
+	status, statusCode, body, err := FetchUserStatusWithClient(ctx, e.transformer.httpClient, e.transformer.baseURL, token, e.transformer.clientVersion, e.transformer.accountKey(token))
 	if statusCode == http.StatusUnauthorized {
 		e.transformer.onTokenVerified(ctx, TokenCheckInvalid, err)
 		return
 	}
+	if code, _, ok := parseConnectJSONError(body); ok && code == "unauthenticated" {
+		e.transformer.onTokenVerified(ctx, TokenCheckInvalid, errors.New("unauthenticated"))
+		return
+	}
 	if err == nil && statusCode == http.StatusOK {
+		if status.Plan == "" {
+			e.transformer.onTokenVerified(ctx, TokenCheckUnknown, errors.New("GetUserStatus returned HTTP 200 without plan"))
+			return
+		}
+		if e.transformer.onUserStatus != nil {
+			e.transformer.onUserStatus(ctx, status)
+		}
 		e.transformer.onTokenVerified(ctx, TokenCheckValid, nil)
 		return
 	}
@@ -436,11 +583,78 @@ func (e *devinExecutor) verifyTokenAsync(ctx context.Context, _ *httpclient.Erro
 	e.verifyToken(ctx)
 }
 
+// FetchUserStatusWithClient calls Devin's unary GetUserStatus endpoint using AxonHub's
+// httpclient.HttpClient (preserving channel proxy and redirect policies) when provided.
+func FetchUserStatusWithClient(ctx context.Context, hc *httpclient.HttpClient, baseURL, token, clientVersion, accountKey string) (UserStatus, int, []byte, error) {
+	baseURL = strings.TrimSuffix(strings.TrimSpace(baseURL), "##")
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	if hc == nil {
+		return fetchUserStatusStdlib(ctx, nil, baseURL, token, clientVersion, accountKey)
+	}
+	if clientVersion == "" {
+		clientVersion = DefaultClientVersion
+	}
+	if accountKey == "" {
+		sum := sha256.Sum256([]byte(token))
+		accountKey = hex.EncodeToString(sum[:8])
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	reqBytes := EncodeUserStatusRequest(Identity{
+		ClientVersion: clientVersion,
+		Token:         token,
+		OS:            clientOSLinux,
+		Fingerprint:   DeviceFingerprint(accountKey),
+	})
+	url := strings.TrimRight(baseURL, "/") + UserStatusPath
+	req := httpclient.NewRequestBuilder().
+		WithMethod(http.MethodPost).
+		WithURL(url).
+		WithHeader("Authorization", "Basic "+token+"-"+token).
+		WithHeader("Content-Type", "application/proto").
+		WithHeader("Connect-Protocol-Version", "1").
+		WithHeader("Accept", "*/*").
+		WithBody(bytes.Clone(reqBytes)).
+		Build()
+
+	resp, err := hc.WithRejectRedirects().Do(reqCtx, req)
+	if err != nil {
+		if httpErr, ok := errors.AsType[*httpclient.Error](err); ok {
+			return UserStatus{}, httpErr.StatusCode, httpErr.Body, httpErr
+		}
+		return UserStatus{}, 0, nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return UserStatus{}, resp.StatusCode, resp.Body, fmt.Errorf("GetUserStatus returned HTTP %d", resp.StatusCode)
+	}
+	return ParseUserStatus(resp.Body), resp.StatusCode, resp.Body, nil
+}
+
 // FetchUserStatus calls Devin's unary GetUserStatus endpoint (application/proto, no Connect envelope).
 func FetchUserStatus(ctx context.Context, httpClient *http.Client, baseURL, token, clientVersion, accountKey string) (UserStatus, int, error) {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 20 * time.Second}
+	st, code, _, err := fetchUserStatusStdlib(ctx, httpClient, baseURL, token, clientVersion, accountKey)
+	if err != nil {
+		return st, code, err
 	}
+	if st.Plan == "" {
+		return st, code, errors.New("GetUserStatus returned HTTP 200 without a plan")
+	}
+	return st, code, nil
+}
+
+func fetchUserStatusStdlib(ctx context.Context, httpClient *http.Client, baseURL, token, clientVersion, accountKey string) (UserStatus, int, []byte, error) {
+	if httpClient == nil {
+		httpClient = &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	baseURL = strings.TrimSuffix(strings.TrimSpace(baseURL), "##")
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
@@ -460,7 +674,7 @@ func FetchUserStatus(ctx context.Context, httpClient *http.Client, baseURL, toke
 	url := strings.TrimRight(baseURL, "/") + UserStatusPath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBytes))
 	if err != nil {
-		return UserStatus{}, 0, err
+		return UserStatus{}, 0, nil, err
 	}
 	httpReq.Header.Set("Authorization", "Basic "+token+"-"+token)
 	httpReq.Header.Set("Content-Type", "application/proto")
@@ -469,20 +683,16 @@ func FetchUserStatus(ctx context.Context, httpClient *http.Client, baseURL, toke
 
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
-		return UserStatus{}, 0, err
+		return UserStatus{}, 0, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
-		return UserStatus{}, resp.StatusCode, err
+		return UserStatus{}, resp.StatusCode, nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return UserStatus{}, resp.StatusCode, fmt.Errorf("GetUserStatus returned HTTP %d", resp.StatusCode)
+		return UserStatus{}, resp.StatusCode, data, fmt.Errorf("GetUserStatus returned HTTP %d", resp.StatusCode)
 	}
-	status := ParseUserStatus(data)
-	if status.Plan == "" {
-		return status, resp.StatusCode, errors.New("GetUserStatus returned HTTP 200 without a plan")
-	}
-	return status, resp.StatusCode, nil
+	return ParseUserStatus(data), resp.StatusCode, data, nil
 }

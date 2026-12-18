@@ -30,7 +30,9 @@ import (
 	"go.uber.org/fx"
 
 	"github.com/looplj/axonhub/internal/ent/channel"
+	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/internal/pkg/xcache"
+	"github.com/looplj/axonhub/internal/scopes"
 	"github.com/looplj/axonhub/internal/server/biz"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/transformer/devin"
@@ -207,9 +209,35 @@ func (h *DevinHandlers) callJSON(
 	return resp.StatusCode, resp.Body, nil
 }
 
-func (h *DevinHandlers) lookupDevinChannel(c *gin.Context) (*biz.Channel, string, bool) {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil || id <= 0 {
+func requireDevinScope(c *gin.Context, required scopes.ScopeSlug) bool {
+	if !scopes.UserHasScope(c.Request.Context(), required) {
+		JSONError(c, http.StatusForbidden, fmt.Errorf("permission denied: %s required", required))
+		return false
+	}
+	return true
+}
+
+func parseDevinChannelID(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, errors.New("invalid channel id")
+	}
+	if id, err := strconv.Atoi(trimmed); err == nil && id > 0 {
+		return id, nil
+	}
+	guid, err := objects.ParseGUID(trimmed)
+	if err != nil || guid.ID <= 0 || (guid.Type != "" && !strings.EqualFold(guid.Type, "Channel")) {
+		return 0, errors.New("invalid channel id")
+	}
+	return guid.ID, nil
+}
+
+func (h *DevinHandlers) lookupDevinChannel(c *gin.Context, required scopes.ScopeSlug) (*biz.Channel, string, bool) {
+	if !requireDevinScope(c, required) {
+		return nil, "", false
+	}
+	id, err := parseDevinChannelID(c.Param("id"))
+	if err != nil {
 		JSONError(c, http.StatusBadRequest, errors.New("invalid channel id"))
 		return nil, "", false
 	}
@@ -337,6 +365,9 @@ func devinRefusal(status int, body []byte) string {
 // StartOAuth generates a Devin CLI PKCE login URL.
 // POST /admin/devin/oauth/start
 func (h *DevinHandlers) StartOAuth(c *gin.Context) {
+	if !requireDevinScope(c, scopes.ScopeWriteChannels) {
+		return
+	}
 	pkce, err := newDevinPKCE()
 	if err != nil {
 		JSONError(c, http.StatusInternalServerError, err)
@@ -368,6 +399,9 @@ type devinExchangeRequest struct {
 // Exchange exchanges a pasted Devin CLI authorization code (or normalizes a pasted token).
 // POST /admin/devin/oauth/exchange
 func (h *DevinHandlers) Exchange(c *gin.Context) {
+	if !requireDevinScope(c, scopes.ScopeWriteChannels) {
+		return
+	}
 	ctx := c.Request.Context()
 	var req devinExchangeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -443,12 +477,28 @@ func (h *DevinHandlers) Exchange(c *gin.Context) {
 // GetChannelStatus returns runtime counters, pause state, and ChatGPT verification TTL for a Devin channel.
 // GET /admin/devin/channels/:id/status
 func (h *DevinHandlers) GetChannelStatus(c *gin.Context) {
-	ch, _, ok := h.lookupDevinChannel(c)
+	ch, token, ok := h.lookupDevinChannel(c, scopes.ScopeReadChannels)
 	if !ok {
 		return
 	}
-	now := time.Now()
 	snap := biz.GetDevinRuntimeSnapshot(ch.ID)
+	if token != "" && (c.Query("refresh") == "1" || snap.Plan == "") {
+		hc, cleanup := h.buildClient(h.proxyOf(ch))
+		clientVersion := devin.DefaultClientVersion
+		if ch.Settings != nil && ch.Settings.Devin != nil && strings.TrimSpace(ch.Settings.Devin.ClientVersion) != "" {
+			clientVersion = strings.TrimSpace(ch.Settings.Devin.ClientVersion)
+		}
+		baseURL := ch.BaseURL
+		if strings.TrimSpace(baseURL) == "" {
+			baseURL = h.codeiumBaseURL
+		}
+		if st, code, _, err := devin.FetchUserStatusWithClient(c.Request.Context(), hc, baseURL, token, clientVersion, ""); err == nil && code == http.StatusOK && st.Plan != "" {
+			biz.RecordDevinUserStatus(ch.ID, st)
+			snap = biz.GetDevinRuntimeSnapshot(ch.ID)
+		}
+		cleanup()
+	}
+	now := time.Now()
 	var manualUntil *time.Time
 	manualReason := ""
 	if ch.Settings != nil && ch.Settings.Devin != nil {
@@ -456,12 +506,12 @@ func (h *DevinHandlers) GetChannelStatus(c *gin.Context) {
 		manualReason = ch.Settings.Devin.PauseReason
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"runtime":                  snap,
-		"paused":                   biz.IsDevinChannelPaused(ch.Channel, now),
-		"manual_paused_until":      manualUntil,
-		"manual_pause_reason":      manualReason,
+		"runtime":                   snap,
+		"paused":                    biz.IsDevinChannelPaused(ch.Channel, now),
+		"manual_paused_until":       manualUntil,
+		"manual_pause_reason":       manualReason,
 		"chatgpt_verified_until_ms": h.verifiedUntilMs(ch.ID),
-		"now_ms":                   now.UnixMilli(),
+		"now_ms":                    now.UnixMilli(),
 	})
 }
 
@@ -472,7 +522,7 @@ type devinPauseRequest struct {
 // PauseChannel manually pauses routing for a Devin channel in runtime state.
 // POST /admin/devin/channels/:id/pause
 func (h *DevinHandlers) PauseChannel(c *gin.Context) {
-	ch, _, ok := h.lookupDevinChannel(c)
+	ch, _, ok := h.lookupDevinChannel(c, scopes.ScopeWriteChannels)
 	if !ok {
 		return
 	}
@@ -497,7 +547,7 @@ func (h *DevinHandlers) PauseChannel(c *gin.Context) {
 // ResumeChannel clears any runtime pause for a Devin channel.
 // POST /admin/devin/channels/:id/resume
 func (h *DevinHandlers) ResumeChannel(c *gin.Context) {
-	ch, _, ok := h.lookupDevinChannel(c)
+	ch, _, ok := h.lookupDevinChannel(c, scopes.ScopeWriteChannels)
 	if !ok {
 		return
 	}
@@ -508,7 +558,7 @@ func (h *DevinHandlers) ResumeChannel(c *gin.Context) {
 // ChatGPTVerifyStart generates step-1 Google login URL to obtain a web session token for ChatGPT linking.
 // POST /admin/devin/channels/:id/chatgpt/verify/start
 func (h *DevinHandlers) ChatGPTVerifyStart(c *gin.Context) {
-	ch, token, ok := h.lookupDevinChannel(c)
+	ch, token, ok := h.lookupDevinChannel(c, scopes.ScopeWriteChannels)
 	if !ok {
 		return
 	}
@@ -553,7 +603,7 @@ type devinPastedCallbackRequest struct {
 // ChatGPTVerifyFinish exchanges the Google callback URL and verifies it matches the channel's Devin user_id.
 // POST /admin/devin/channels/:id/chatgpt/verify/finish
 func (h *DevinHandlers) ChatGPTVerifyFinish(c *gin.Context) {
-	ch, cliToken, ok := h.lookupDevinChannel(c)
+	ch, cliToken, ok := h.lookupDevinChannel(c, scopes.ScopeWriteChannels)
 	if !ok {
 		return
 	}
@@ -637,7 +687,7 @@ func (h *DevinHandlers) ChatGPTVerifyFinish(c *gin.Context) {
 // ChatGPTLinkStart generates step-2 OpenAI OAuth authorization URL.
 // POST /admin/devin/channels/:id/chatgpt/link/start
 func (h *DevinHandlers) ChatGPTLinkStart(c *gin.Context) {
-	ch, _, ok := h.lookupDevinChannel(c)
+	ch, _, ok := h.lookupDevinChannel(c, scopes.ScopeWriteChannels)
 	if !ok {
 		return
 	}
@@ -703,7 +753,7 @@ func (h *DevinHandlers) ChatGPTLinkStart(c *gin.Context) {
 // ChatGPTLinkFinish completes OpenAI linking and enables openai-token-sharing.
 // POST /admin/devin/channels/:id/chatgpt/link/finish
 func (h *DevinHandlers) ChatGPTLinkFinish(c *gin.Context) {
-	ch, cliToken, ok := h.lookupDevinChannel(c)
+	ch, cliToken, ok := h.lookupDevinChannel(c, scopes.ScopeWriteChannels)
 	if !ok {
 		return
 	}
@@ -789,7 +839,7 @@ func (h *DevinHandlers) updateSharing(ctx context.Context, hc *httpclient.HttpCl
 // GetChatGPTSharing reads /users/openai-token-sharing status.
 // GET /admin/devin/channels/:id/chatgpt/sharing
 func (h *DevinHandlers) GetChatGPTSharing(c *gin.Context) {
-	ch, cliToken, ok := h.lookupDevinChannel(c)
+	ch, cliToken, ok := h.lookupDevinChannel(c, scopes.ScopeReadChannels)
 	if !ok {
 		return
 	}
@@ -824,7 +874,7 @@ type devinSharingRequest struct {
 // SetChatGPTSharing enables or disables ChatGPT token sharing.
 // POST /admin/devin/channels/:id/chatgpt/sharing
 func (h *DevinHandlers) SetChatGPTSharing(c *gin.Context) {
-	ch, cliToken, ok := h.lookupDevinChannel(c)
+	ch, cliToken, ok := h.lookupDevinChannel(c, scopes.ScopeWriteChannels)
 	if !ok {
 		return
 	}

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -66,9 +67,10 @@ type streamOptions struct {
 	jsonCheck    *JSONCheck
 	routes       map[string]ToolRouteKV
 	requestBytes int
-	onFallback   func(FallbackEvent)
-	onTokenCheck func(ClassifiedError)
-	onReply      func(ReplyEvent)
+	onFallback     func(FallbackEvent)
+	onTokenCheck   func(ClassifiedError)
+	onAccountPause func(ClassifiedError)
+	onReply        func(ReplyEvent)
 }
 
 type liveToolCall struct {
@@ -77,6 +79,7 @@ type liveToolCall struct {
 	args       strings.Builder
 	invalid    bool
 	emitted    int
+	sentAny    bool
 	custom     bool
 	customWrap *customInputStream
 	index      int
@@ -150,6 +153,9 @@ func (p *eventProcessor) processEvent(ev *httpclient.StreamEvent) ([]*llm.Respon
 			classified := Classify(endErr.Code, endErr.Message, p.opts.requestBytes, 0)
 			if classified.TokenSuspect {
 				return nil, &tokenSuspectError{classified: classified}
+			}
+			if classified.Pause != nil && p.opts.onAccountPause != nil {
+				p.opts.onAccountPause(classified)
 			}
 			return nil, classified.ToResponseError()
 		}
@@ -345,6 +351,12 @@ func (p *eventProcessor) streamToolCalls(out []*llm.Response) []*llm.Response {
 			route = ToolRouteKV{WireName: call.name, Name: call.name}
 		}
 		if !call.opened {
+			// In JSON mode, flush any commentary text collected before the first tool call.
+			if p.opts.jsonOutput && p.heldText.Len() > 0 {
+				held := p.heldText.String()
+				p.heldText.Reset()
+				out = p.emitOrBuffer(out, p.chunk(&llm.Message{Content: llm.MessageContent{Content: &held}}))
+			}
 			call.opened = true
 			call.custom = route.Custom
 			if call.custom {
@@ -360,13 +372,17 @@ func (p *eventProcessor) streamToolCalls(out []*llm.Response) []*llm.Response {
 				// Emit custom tool call once complete to keep input cleanly unwrapped.
 				continue
 			}
+			flatName := route.Name
+			if route.Namespace != "" && !strings.HasPrefix(flatName, route.Namespace+"__") {
+				flatName = route.Namespace + "__" + flatName
+			}
 			out = p.emitOrBuffer(out, p.chunk(&llm.Message{
 				ToolCalls: []llm.ToolCall{{
 					Index: call.index,
 					ID:    callID,
 					Type:  llm.ToolTypeFunction,
 					Function: llm.FunctionCall{
-						Name:      route.Name,
+						Name:      flatName,
 						Namespace: route.Namespace,
 					},
 				}},
@@ -381,7 +397,11 @@ func (p *eventProcessor) streamToolCalls(out []*llm.Response) []*llm.Response {
 		}
 		fresh := fullArgs[call.emitted:]
 		call.emitted = len(fullArgs)
+		if !call.sentAny {
+			fresh = strings.TrimLeftFunc(fresh, unicode.IsSpace)
+		}
 		if fresh != "" {
+			call.sentAny = true
 			out = p.emitOrBuffer(out, p.chunk(&llm.Message{
 				ToolCalls: []llm.ToolCall{{
 					Index:    call.index,
@@ -483,6 +503,17 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 			}
 		}
 		hasValidCalls = true
+		if !c.custom && !c.sentAny && rawArgs == "" {
+			c.sentAny = true
+			out = append(out, p.chunk(&llm.Message{
+				ToolCalls: []llm.ToolCall{{
+					Index:    c.index,
+					ID:       c.id,
+					Type:     llm.ToolTypeFunction,
+					Function: llm.FunctionCall{Arguments: "{}"},
+				}},
+			}))
+		}
 		if c.custom {
 			route := p.opts.routes[c.name]
 			if route.Name == "" {
@@ -519,27 +550,43 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 		}
 	}
 
-	// Emit reasoning continuation item if a signature was returned.
+	// Emit reasoning continuation item(s) if thinking or signature was returned.
 	var finalMsg llm.Message
-	if len(p.signature) > 0 {
+	if hasReasoning {
 		enc := EncodeReasoning(ReasoningPayload{
 			Thinking:      string(p.thinking),
 			Signature:     p.signature,
 			SignatureType: p.signatureType,
 			Origin:        reasoningOrigin(p.opts.accountKey, p.opts.model),
 		})
-		finalMsg.ReasoningSignature = &enc
-		finalMsg.ReasoningItems = []llm.ReasoningItem{{
-			ID:        "rs_" + p.id[6:14],
-			Content:   string(p.thinking),
-			Signature: enc,
-		}}
+		parts := SplitReasoning(enc, p.id[6:14], reasoningPartBytes)
+		finalMsg.ReasoningSignature = &parts[0]
+		items := make([]llm.ReasoningItem, len(parts))
+		for i, part := range parts {
+			itemID := "rs_" + p.id[6:14]
+			if i > 0 {
+				itemID = fmt.Sprintf("rs_%s_%d", p.id[6:14], i+1)
+			}
+			content := ""
+			if i == 0 {
+				content = string(p.thinking)
+			}
+			items[i] = llm.ReasoningItem{
+				ID:        itemID,
+				Content:   content,
+				Signature: part,
+			}
+		}
+		finalMsg.ReasoningItems = items
 	}
 
 	finishReason := "stop"
-	if truncated {
+	switch {
+	case p.stopReason != nil && (*p.stopReason == 1 || *p.stopReason == 3):
 		finishReason = "length"
-	} else if hasValidCalls {
+	case p.stopReason != nil && *p.stopReason == 11:
+		finishReason = "content_filter"
+	case hasValidCalls:
 		finishReason = "tool_calls"
 	}
 	resp := p.chunk(&finalMsg)
@@ -581,9 +628,6 @@ func (p *eventProcessor) chunk(delta *llm.Message) *llm.Response {
 		p.roleSent = true
 	}
 	model := p.opts.model
-	if p.usage.ModelUID != "" {
-		model = p.usage.ModelUID
-	}
 	return &llm.Response{
 		ID:      p.id,
 		Object:  "chat.completion.chunk",
@@ -680,14 +724,24 @@ type customInputStream struct{}
 
 func unwrapCustomInput(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || trimmed == "{}" {
 		return ""
 	}
-	var obj struct {
-		Input *string `json:"input"`
-	}
-	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj.Input != nil {
-		return *obj.Input
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+		switch v := parsed.(type) {
+		case map[string]any:
+			if val, exists := v["input"]; exists {
+				if s, ok := val.(string); ok {
+					return s
+				}
+				if encoded, err := json.Marshal(val); err == nil {
+					return string(encoded)
+				}
+			}
+		case string:
+			return v
+		}
 	}
 	return raw
 }

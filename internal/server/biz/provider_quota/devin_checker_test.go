@@ -191,3 +191,61 @@ func TestDevinQuotaChecker_UnauthorizedEvictsOrgCacheAndReturnsInvalidCreds(t *t
 	require.ErrorIs(t, err, ErrInvalidCredentials)
 	require.Equal(t, int32(2), selfCalls.Load())
 }
+
+func TestDevinQuotaChecker_StrictCapsExhaustionWhileLenientExhausts(t *testing.T) {
+	const (
+		orgID = "org-22222222222222222222222222222222"
+		token = "devin-session-token$strict-cap-token"
+	)
+	evictDevinOrgID(token)
+	t.Cleanup(func() { evictDevinOrgID(token) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v3/self":
+			_, _ = w.Write([]byte(`{"org_id":"` + orgID + `"}`))
+		case "/" + orgID + "/billing/quota/usage":
+			_, _ = w.Write([]byte(`{
+				"weekly_percentage": 100,
+				"daily_percentage": 100,
+				"hide_daily_quota": false
+			}`))
+		case "/" + orgID + "/billing/quota/my-on-demand-usage":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	checker := &DevinQuotaChecker{httpClient: httpclient.NewHttpClient(), apiBaseURL: srv.URL}
+
+	// Default (strict) mode keeps ChatGPT-plan channel routable even at 100% Devin credits usage.
+	strictCh := &ent.Channel{
+		Type:        channel.TypeDevin,
+		Credentials: objects.ChannelCredentials{APIKey: token},
+	}
+	gotStrict, err := checker.CheckQuota(context.Background(), strictCh)
+	require.NoError(t, err)
+	require.Equal(t, "warning", gotStrict.Status)
+	require.True(t, gotStrict.Ready)
+	require.Len(t, gotStrict.Limits, 2)
+	require.InDelta(t, devinStrictPlanUsageCap, gotStrict.Limits[0].UsageRatio, 1e-9)
+	require.InDelta(t, devinStrictPlanUsageCap, gotStrict.Limits[1].UsageRatio, 1e-9)
+	require.Equal(t, 100.0, gotStrict.RawData["weekly_percentage"])
+	require.Equal(t, 100.0, gotStrict.RawData["daily_percentage"])
+
+	// Lenient mode marks 100% Devin credits usage as exhausted.
+	lenientCh := &ent.Channel{
+		Type:        channel.TypeDevin,
+		Credentials: objects.ChannelCredentials{APIKey: token},
+		Settings: &objects.ChannelSettings{
+			Devin: &objects.ChannelDevinSettings{FallbackMode: "lenient"},
+		},
+	}
+	gotLenient, err := checker.CheckQuota(context.Background(), lenientCh)
+	require.NoError(t, err)
+	require.Equal(t, "exhausted", gotLenient.Status)
+	require.False(t, gotLenient.Ready)
+	require.InDelta(t, 1.0, gotLenient.Limits[0].UsageRatio, 1e-9)
+}

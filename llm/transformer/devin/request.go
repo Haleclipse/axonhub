@@ -24,6 +24,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/looplj/axonhub/llm"
@@ -126,6 +128,39 @@ func EncodeReasoning(r ReasoningPayload) string {
 	}
 	raw, _ := json.Marshal(payload)
 	return reasoningPrefixV1 + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+const reasoningPartBytes = 160 * 1024
+
+// SplitReasoning splits an oversized reasoning payload on UTF-8 rune boundaries
+// into cprdevin.part.v1.<tag>.<index>.<count>.<chunk> items, matching translate.rs::split_reasoning.
+func SplitReasoning(encrypted, tag string, maxBytes int) []string {
+	if maxBytes <= 0 || len(encrypted) <= maxBytes {
+		return []string{encrypted}
+	}
+	var chunks []string
+	rest := encrypted
+	for len(rest) > 0 {
+		end := maxBytes
+		if end > len(rest) {
+			end = len(rest)
+		}
+		for end > 0 && end < len(rest) && !utf8.RuneStart(rest[end]) {
+			end--
+		}
+		if end == 0 {
+			_, size := utf8.DecodeRuneInString(rest)
+			end = size
+		}
+		chunks = append(chunks, rest[:end])
+		rest = rest[end:]
+	}
+	count := len(chunks)
+	out := make([]string, count)
+	for i, chunk := range chunks {
+		out[i] = fmt.Sprintf("%s%s.%d.%d.%s", reasoningPartPrefix, tag, i, count, chunk)
+	}
+	return out
 }
 
 // DecodeReasoning parses cprdevin.v1. or cprdevin.v2. reasoning continuation strings.
@@ -285,17 +320,17 @@ func DevinIdentity(text string) string {
 		if pos < 0 {
 			break
 		}
-		var before byte
 		hasBefore := pos > 0
+		var before rune
 		if hasBefore {
-			before = rest[pos-1]
+			before, _ = utf8.DecodeLastRuneInString(rest[:pos])
 		}
-		var after byte
 		hasAfter := pos+5 < len(rest)
+		var after rune
 		if hasAfter {
-			after = rest[pos+5]
+			after, _ = utf8.DecodeRuneInString(rest[pos+5:])
 		}
-		standalone := (!hasBefore || !isBeforeWordByte(before)) && (!hasAfter || !isAfterWordByte(after))
+		standalone := (!hasBefore || !isBeforeWordRune(before)) && (!hasAfter || !isAfterWordRune(after))
 		out.WriteString(rest[:pos])
 		if standalone {
 			out.WriteString("Devin")
@@ -308,14 +343,14 @@ func DevinIdentity(text string) string {
 	return out.String()
 }
 
-func isBeforeWordByte(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-		c == '_' || c == '-' || c == '.' || c == '/' || c == '\\' || c >= 0x80
+func isBeforeWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsNumber(r) ||
+		r == '_' || r == '-' || r == '.' || r == '/' || r == '\\'
 }
 
-func isAfterWordByte(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-		c == '_' || c == '-' || c == '/' || c == '\\' || c >= 0x80
+func isAfterWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsNumber(r) ||
+		r == '_' || r == '-' || r == '/' || r == '\\'
 }
 
 func sanitizeDescription(text string) string {
@@ -801,6 +836,20 @@ func extractMessageContent(mc llm.MessageContent) (string, []WireImage, bool) {
 				}
 			}
 			dropped = true
+		case "compaction", "compaction_summary", "context_compaction":
+			if part.Compact != nil {
+				if summary, ok := DecodeCompaction(part.Compact.EncryptedContent); ok {
+					if texts.Len() > 0 {
+						texts.WriteByte('\n')
+					}
+					texts.WriteString(summaryPrefix + "\n" + summary)
+					continue
+				}
+			}
+			if texts.Len() > 0 {
+				texts.WriteByte('\n')
+			}
+			texts.WriteString(foreignSummaryNote)
 		default:
 			dropped = true
 		}
@@ -849,7 +898,10 @@ func convertToolChoice(tc *llm.ToolChoice, ts *toolSet) (*ToolChoice, error) {
 			if name == "" {
 				return nil, nil
 			}
-			wire := ts.wireName("", name)
+			wire := name
+			if _, ok := ts.routes[wire]; !ok {
+				wire = ts.wireName("", name)
+			}
 			if _, ok := ts.routes[wire]; !ok {
 				return nil, fmt.Errorf("%w: tool_choice references unknown tool %q", transformer.ErrInvalidRequest, name)
 			}
@@ -860,6 +912,24 @@ func convertToolChoice(tc *llm.ToolChoice, ts *toolSet) (*ToolChoice, error) {
 		return mapMode(*tc.ToolChoice), nil
 	}
 	return nil, nil
+}
+
+func isRestorableToolChoice(tc *llm.ToolChoice) bool {
+	if tc == nil {
+		return true
+	}
+	if tc.NamedToolChoice != nil {
+		return false
+	}
+	if tc.ToolChoice == nil {
+		return true
+	}
+	switch *tc.ToolChoice {
+	case "", "auto", "none":
+		return true
+	default:
+		return false
+	}
 }
 
 func contentSessionKey(model, systemPrompt string, turns []Turn, tools []ToolSpec) string {
@@ -991,6 +1061,10 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 			if len(msg.ReasoningItems) == 0 && msg.ReasoningSignature != nil && *msg.ReasoningSignature != "" {
 				if rp, ok := DecodeReasoning(*msg.ReasoningSignature); ok && rp.Origin == origin {
 					turns, idx = ensureLastAssistant(turns)
+					if len(turns[idx].Signature) > 0 {
+						turns = append(turns, Turn{Source: 2})
+						idx = len(turns) - 1
+					}
 					turns[idx].Thinking = rp.Thinking
 					turns[idx].Signature = rp.Signature
 					turns[idx].SignatureType = rp.SignatureType
@@ -1013,6 +1087,10 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 				callID := tc.ID
 				if tc.ResponseCustomToolCall != nil {
 					name = tc.ResponseCustomToolCall.Name
+					ns = routeNamespace(tc.Function.Namespace)
+					if ns != "" && strings.HasPrefix(name, ns+"__") {
+						name = strings.TrimPrefix(name, ns+"__")
+					}
 					if tc.ResponseCustomToolCall.CallID != "" {
 						callID = tc.ResponseCustomToolCall.CallID
 					}
@@ -1148,10 +1226,28 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 
 	// Derive session ID before splitting systemParts so the key sees all leading instructions.
 	joinedAllSystem := strings.Join(systemParts, "\n\n")
-	var sessionKey string
+	explicitCacheKey := ""
 	if llmReq.PromptCacheKey != nil && *llmReq.PromptCacheKey != "" && len(*llmReq.PromptCacheKey) <= 128 {
-		sessionKey = *llmReq.PromptCacheKey
-	} else {
+		explicitCacheKey = *llmReq.PromptCacheKey
+	}
+
+	// Restore remembered tools (including # Tool descriptions docs) on tool-less follow-up
+	// compaction turns when scoped to the same prompt_cache_key + model + leading instructions
+	// and when tool_choice is unset / auto / none.
+	now := time.Now()
+	if len(ts.tools) == 0 && state != nil && explicitCacheKey != "" && isRestorableToolChoice(llmReq.ToolChoice) {
+		if rememberedTools, rememberedDocs, rememberedRoutes, ok := state.RecallTools(explicitCacheKey, llmReq.Model, joinedAllSystem, now); ok {
+			ts.tools = rememberedTools
+			ts.docs = rememberedDocs
+			ts.routes = rememberedRoutes
+			toolChoice = &ToolChoice{Mode: "none"}
+		}
+	} else if len(ts.tools) > 0 && state != nil && explicitCacheKey != "" {
+		state.RememberTools(explicitCacheKey, llmReq.Model, joinedAllSystem, ts, now)
+	}
+
+	sessionKey := explicitCacheKey
+	if sessionKey == "" {
 		sessionKey = contentSessionKey(llmReq.Model, joinedAllSystem, turns, ts.tools)
 	}
 
@@ -1163,16 +1259,6 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	// Restore remembered tools on tool-less follow-up compaction turns when available.
-	if len(ts.tools) == 0 && state != nil {
-		if remembered := state.RecallTools(sessionID); len(remembered) > 0 {
-			ts.tools = remembered
-			toolChoice = &ToolChoice{Mode: "none"}
-		}
-	} else if len(ts.tools) > 0 && state != nil {
-		state.RememberTools(sessionID, ts.tools)
 	}
 
 	// Split extra developer/system blocks after the first segment into turn 0 with its own cache breakpoint.

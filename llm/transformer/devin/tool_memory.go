@@ -1,21 +1,35 @@
-// 职责: 维护 Devin 会话级有界内存状态（轮次序号、system 移入 user 记忆、压缩请求的最近工具列表）。
+// 职责: 维护 Devin 会话级有界内存状态（轮次序号、system 移入 user 记忆、压缩请求的最近工具及说明列表）。
 // 关联文件:
 //   llm/transformer/devin/request.go
 //   llm/transformer/devin/outbound.go
 // 注意事项:
-//   所有映射均有上限，超出时淘汰最旧条目，避免长生命周期网关内存无界增长。
+//   所有映射均有上限，超出时先清理过期条目再淘汰最旧条目，避免长生命周期网关内存无界增长。
+//   工具记忆按 (prompt_cache_key, model, leading_system) 区分并保留 3 小时 TTL，同时保存 tools/docs/routes，
+//   以确保压缩请求补回工具后系统提示中的 # Tool descriptions 保持一致，从而命中上游缓存。
 
 package devin
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"sync"
+	"time"
 )
 
 const (
 	maxSessionEntries = 4096
 	maxPolicyEntries  = 4096
-	maxToolMemEntries = 1024
+	maxToolMemEntries = 256
+	toolMemoryTTL     = 3 * time.Hour
 )
+
+type rememberedToolsEntry struct {
+	tools  []ToolSpec
+	docs   []toolDoc
+	routes map[string]ToolRouteKV
+	seenAt time.Time
+}
 
 // SessionState keeps bounded per-channel in-memory session state.
 type SessionState struct {
@@ -24,8 +38,8 @@ type SessionState struct {
 	turnOrder    []string
 	systemInUser map[string]struct{}
 	policyOrder  []string
-	tools        map[string][]ToolSpec
-	toolOrder    []string
+	tools        map[string]rememberedToolsEntry
+	restored     uint64
 }
 
 // NewSessionState creates an empty bounded session tracker.
@@ -33,7 +47,7 @@ func NewSessionState() *SessionState {
 	return &SessionState{
 		turns:        make(map[string]uint64),
 		systemInUser: make(map[string]struct{}),
-		tools:        make(map[string][]ToolSpec),
+		tools:        make(map[string]rememberedToolsEntry),
 	}
 }
 
@@ -90,38 +104,117 @@ func (s *SessionState) MarkSystemInUser(policyKey string) {
 	s.systemInUser[policyKey] = struct{}{}
 }
 
-// RememberTools saves the latest non-empty tool list for a session (used by compaction requests).
-func (s *SessionState) RememberTools(sessionID string, tools []ToolSpec) {
-	if s == nil || sessionID == "" || len(tools) == 0 {
-		return
+func toolMemoryKey(promptCacheKey, model, leadingSystem string) string {
+	if promptCacheKey == "" {
+		return ""
 	}
-	copied := make([]ToolSpec, len(tools))
-	copy(copied, tools)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.tools[sessionID]; !exists && len(s.toolOrder) >= maxToolMemEntries {
-		evict := s.toolOrder[0]
-		s.toolOrder = s.toolOrder[1:]
-		delete(s.tools, evict)
-	} else if !exists {
-		s.toolOrder = append(s.toolOrder, sessionID)
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, part := range []string{promptCacheKey, model, leadingSystem} {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(part)))
+		h.Write(lenBuf[:])
+		h.Write([]byte(part))
 	}
-	s.tools[sessionID] = copied
+	return hex.EncodeToString(h.Sum(nil))
 }
 
-// RecallTools returns a copy of the last remembered tool list for sessionID, if any.
-func (s *SessionState) RecallTools(sessionID string) []ToolSpec {
-	if s == nil || sessionID == "" {
-		return nil
+func cloneRoutes(src map[string]ToolRouteKV) map[string]ToolRouteKV {
+	if len(src) == 0 {
+		return make(map[string]ToolRouteKV)
+	}
+	dst := make(map[string]ToolRouteKV, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// RememberTools saves the latest non-empty tool list, docs, and routes scoped to
+// (promptCacheKey, model, leadingSystem), matching cpr-devin's tool_memory.rs.
+func (s *SessionState) RememberTools(promptCacheKey, model, leadingSystem string, ts *toolSet, now time.Time) {
+	if s == nil || ts == nil || len(ts.tools) == 0 {
+		return
+	}
+	key := toolMemoryKey(promptCacheKey, model, leadingSystem)
+	if key == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	toolsCopy := make([]ToolSpec, len(ts.tools))
+	copy(toolsCopy, ts.tools)
+	docsCopy := make([]toolDoc, len(ts.docs))
+	copy(docsCopy, ts.docs)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tools[key] = rememberedToolsEntry{
+		tools:  toolsCopy,
+		docs:   docsCopy,
+		routes: cloneRoutes(ts.routes),
+		seenAt: now,
+	}
+	if len(s.tools) > maxToolMemEntries {
+		for k, entry := range s.tools {
+			if now.Sub(entry.seenAt) > toolMemoryTTL {
+				delete(s.tools, k)
+			}
+		}
+	}
+	for len(s.tools) > maxToolMemEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, entry := range s.tools {
+			if first || entry.seenAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = entry.seenAt
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.tools, oldestKey)
+	}
+}
+
+// RecallTools restores remembered tools/docs/routes when within TTL.
+func (s *SessionState) RecallTools(promptCacheKey, model, leadingSystem string, now time.Time) ([]ToolSpec, []toolDoc, map[string]ToolRouteKV, bool) {
+	if s == nil {
+		return nil, nil, nil, false
+	}
+	key := toolMemoryKey(promptCacheKey, model, leadingSystem)
+	if key == "" {
+		return nil, nil, nil, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.tools[key]
+	if !ok || len(entry.tools) == 0 || now.Sub(entry.seenAt) > toolMemoryTTL {
+		return nil, nil, nil, false
+	}
+	s.restored++
+
+	toolsCopy := make([]ToolSpec, len(entry.tools))
+	copy(toolsCopy, entry.tools)
+	docsCopy := make([]toolDoc, len(entry.docs))
+	copy(docsCopy, entry.docs)
+	return toolsCopy, docsCopy, cloneRoutes(entry.routes), true
+}
+
+// RestoredCount returns how many times remembered tools were restored for tool-less requests.
+func (s *SessionState) RestoredCount() uint64 {
+	if s == nil {
+		return 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	saved := s.tools[sessionID]
-	if len(saved) == 0 {
-		return nil
-	}
-	copied := make([]ToolSpec, len(saved))
-	copy(copied, saved)
-	return copied
+	return s.restored
 }

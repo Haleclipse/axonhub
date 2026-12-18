@@ -599,6 +599,9 @@ test('Devin exposes channel type, default models, settings, quota typing, and lo
   const providersConfig = read('features/channels/data/config_providers.ts');
   const systemQuotas = read('features/system/data/quotas.ts');
   const channelsGql = read('features/channels/data/channels.ts');
+  const dialog = read('features/channels/components/channels-action-dialog.tsx');
+  const devinApi = read('features/channels/data/devin.ts');
+  const devinAuthPanel = read('features/channels/components/devin-auth-panel.tsx');
 
   assert.match(schema, /apiFormatSchema[\s\S]*'devin\/chat'/);
   assert.match(schema, /channelTypeSchema[\s\S]*'devin'/);
@@ -608,6 +611,11 @@ test('Devin exposes channel type, default models, settings, quota typing, and lo
   assert.match(providersConfig, /devin:\s*{[\s\S]*channelTypes:\s*\['devin'\]/);
   assert.match(systemQuotas, /type:\s*'devin';[\s\S]*quotaData:\s*ProviderDevinQuotaData/);
   assert.ok((channelsGql.match(/devin \{ fallbackMode fallbackCooldownMinutes clientVersion pausedUntil pauseReason \}/g) || []).length >= 9);
+  assert.match(dialog, /devin:\s*settingsForSubmit\?\.devin,/);
+  assert.match(dialog, /<DevinChannelSettings[\s\S]*proxyConfig=\{proxyConfig\}/);
+  assert.match(devinApi, /extractNumberID/);
+  assert.match(devinAuthPanel, /form\.setValue\('credentials\.apiKeys'/);
+  assert.match(devinAuthPanel, /proxy:\s*proxyConfig/);
 
   for (const locale of ['en', 'zh-CN']) {
     const channels = parseLocale(locale);
@@ -616,6 +624,9 @@ test('Devin exposes channel type, default models, settings, quota typing, and lo
     assert.equal(channels['channels.providers.devin'], 'Devin');
     assert.ok(channels['channels.dialogs.fields.apiFormat.formats.devin/chat']);
     assert.ok(channels['channels.dialogs.fields.devin.fallbackMode.label']);
+    assert.ok(channels['channels.dialogs.devin.runtime.planSummary']);
+    assert.ok(channels['channels.dialogs.devin.runtime.gptTodaySummary']);
+    assert.ok(channels['channels.dialogs.devin.runtime.failuresSummary']);
     assert.ok(system['quota.label.devin.overage_balance']);
     assert.ok(system['quota.label.devin.on_demand_spent']);
     assert.ok(system['system.quota.collection.providers.devin']);

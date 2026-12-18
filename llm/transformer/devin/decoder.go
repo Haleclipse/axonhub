@@ -83,6 +83,7 @@ func (d *connectDecoder) Next() bool {
 			Protocol: true,
 		})
 		d.current = &httpclient.StreamEvent{Type: eventTypeError, Data: ev}
+		_ = d.Close()
 		return true
 	}
 
@@ -96,14 +97,17 @@ func (d *connectDecoder) Next() bool {
 				Malformed: true,
 			})
 			d.current = &httpclient.StreamEvent{Type: eventTypeError, Data: ev}
+			_ = d.Close()
 			return true
 		}
 		if endErr != nil {
 			ev, _ := json.Marshal(endErr)
 			d.current = &httpclient.StreamEvent{Type: eventTypeEndStream, Data: ev}
+			_ = d.Close()
 			return true
 		}
 		d.current = &httpclient.StreamEvent{Type: eventTypeEndStream, Data: []byte("{}")}
+		_ = d.Close()
 		return true
 	}
 
@@ -115,6 +119,7 @@ func (d *connectDecoder) Next() bool {
 			Protocol: true,
 		})
 		d.current = &httpclient.StreamEvent{Type: eventTypeError, Data: ev}
+		_ = d.Close()
 		return true
 	}
 

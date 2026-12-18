@@ -1,4 +1,4 @@
-// 职责: 实现 Connect-RPC 5 字节流式帧编解码、可选 gzip 解压与 end-stream 错误解析。
+// 职责: 实现 Connect-RPC 5 字节流式帧编解码与 end-stream 错误解析。
 // 关联文件:
 //   llm/transformer/devin/decoder.go
 //   llm/transformer/devin/outbound.go
@@ -10,7 +10,6 @@ package devin
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -73,24 +72,6 @@ func readConnectFrame(r io.Reader) (connectFrame, error) {
 	}
 
 	return connectFrame{Flags: flags, Payload: payload}, nil
-}
-
-// decompressGzip inflates a gzip-compressed Connect envelope with a strict cap.
-func decompressGzip(payload []byte) ([]byte, error) {
-	zr, err := gzip.NewReader(bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = zr.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(zr, maxConnectFrameBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxConnectFrameBytes {
-		return nil, ErrFrameTooLarge
-	}
-	return data, nil
 }
 
 // endStreamError represents the JSON error object in a Connect end-stream frame.

@@ -13,15 +13,17 @@ import { useTranslation } from 'react-i18next';
 import { FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import type { ProxyConfig } from '../hooks/use-oauth-flow';
 import { DevinAuthPanel } from './devin-auth-panel';
 
 interface DevinChannelSettingsProps {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   form: UseFormReturn<any>;
   channelId?: string;
+  proxyConfig?: ProxyConfig;
 }
 
-export function DevinChannelSettings({ form, channelId }: DevinChannelSettingsProps) {
+export function DevinChannelSettings({ form, channelId, proxyConfig }: DevinChannelSettingsProps) {
   const { t } = useTranslation();
 
   return (
@@ -116,7 +118,7 @@ export function DevinChannelSettings({ form, channelId }: DevinChannelSettingsPr
         )}
       />
 
-      <DevinAuthPanel form={form} channelId={channelId} />
+      <DevinAuthPanel form={form} channelId={channelId} proxyConfig={proxyConfig} />
     </div>
   );
 }

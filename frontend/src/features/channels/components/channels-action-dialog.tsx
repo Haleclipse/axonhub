@@ -1874,6 +1874,7 @@ export function ChannelsActionDialog({
           // the settings patch; mergeChannelSettingsForUpdate preserves the
           // field when the patch omits it and carries the null clear through.
           providerQuota: settingsForSubmit?.providerQuota,
+          devin: settingsForSubmit?.devin,
           ...quotaRoutingModeSettingsPatch(quotaRoutingMode),
           ...(shouldUpdateModelProtocols
             ? { modelProtocols: getModelProtocolsForApiFormat(selectedApiFormat, supportedModels, existingModelProtocols) }
@@ -3615,7 +3616,9 @@ export function ChannelsActionDialog({
                         />
                       )}
 
-                      {isDevinType && <DevinChannelSettings form={form} channelId={isEdit ? currentRow?.id : undefined} />}
+                      {isDevinType && (
+                        <DevinChannelSettings form={form} channelId={isEdit ? currentRow?.id : undefined} proxyConfig={proxyConfig} />
+                      )}
 
                       <FormItem className='grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-8'>
                         <FormLabel className='pt-2 font-medium md:col-span-2 md:text-right'>

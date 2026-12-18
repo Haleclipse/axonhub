@@ -34,14 +34,16 @@ import {
   type DevinChannelStatus,
   type DevinSharingStatus,
 } from '../data/devin';
+import type { ProxyConfig } from '../hooks/use-oauth-flow';
 
 interface DevinAuthPanelProps {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   form: UseFormReturn<any>;
   channelId?: string;
+  proxyConfig?: ProxyConfig;
 }
 
-export function DevinAuthPanel({ form, channelId }: DevinAuthPanelProps) {
+export function DevinAuthPanel({ form, channelId, proxyConfig }: DevinAuthPanelProps) {
   const { t } = useTranslation();
 
   // CLI PKCE login state
@@ -61,20 +63,26 @@ export function DevinAuthPanel({ form, channelId }: DevinAuthPanelProps) {
   const [linkPasted, setLinkPasted] = useState('');
   const [linkBusy, setLinkBusy] = useState(false);
 
-  const loadStatus = useCallback(async () => {
-    if (!channelId) return;
-    setStatusLoading(true);
-    try {
-      const [st, sh] = await Promise.allSettled([getDevinChannelStatus(channelId), getDevinChatGPTSharing(channelId)]);
-      if (st.status === 'fulfilled') setStatus(st.value);
-      if (sh.status === 'fulfilled') setSharing(sh.value);
-    } finally {
-      setStatusLoading(false);
-    }
-  }, [channelId]);
+  const loadStatus = useCallback(
+    async (refresh = false) => {
+      if (!channelId) return;
+      setStatusLoading(true);
+      try {
+        const [st, sh] = await Promise.allSettled([
+          getDevinChannelStatus(channelId, refresh),
+          getDevinChatGPTSharing(channelId),
+        ]);
+        if (st.status === 'fulfilled') setStatus(st.value);
+        if (sh.status === 'fulfilled') setSharing(sh.value);
+      } finally {
+        setStatusLoading(false);
+      }
+    },
+    [channelId]
+  );
 
   useEffect(() => {
-    void loadStatus();
+    void loadStatus(false);
   }, [loadStatus]);
 
   const handlePKCEStart = async () => {
@@ -95,13 +103,22 @@ export function DevinAuthPanel({ form, channelId }: DevinAuthPanelProps) {
     if (!pkceSession || !pkceInput.trim()) return;
     setPkceBusy(true);
     try {
-      const proxy = form.getValues('settings.proxy') || undefined;
       const res = await devinOAuthExchange({
         session_id: pkceSession.sessionId,
         input: pkceInput.trim(),
-        proxy,
+        proxy: proxyConfig,
       });
-      form.setValue('credentials.apiKey', res.token, { shouldDirty: true, shouldValidate: true });
+      const existing = form.getValues('credentials.apiKeys');
+      const normalized = Array.isArray(existing)
+        ? existing
+            .map((k: unknown) => (typeof k === 'string' ? k.trim() : ''))
+            .filter((k: string) => k !== '' && k !== res.token)
+        : [];
+      const nextKeys = normalized.length <= 1 ? [res.token] : [res.token, ...normalized];
+      form.setValue('credentials.apiKeys', nextKeys, { shouldDirty: true, shouldValidate: true });
+      if (form.getValues('credentials.apiKey')) {
+        form.setValue('credentials.apiKey', undefined, { shouldDirty: true });
+      }
       setPkceSession(null);
       setPkceInput('');
       toast.success(t('channels.dialogs.devin.pkce.completed', { account: res.email || res.user_name || res.user_id }));
@@ -220,6 +237,8 @@ export function DevinAuthPanel({ form, channelId }: DevinAuthPanelProps) {
 
   const verified = Boolean(status?.chatgpt_verified_until_ms && status.chatgpt_verified_until_ms > status.now_ms);
   const credits = status ? status.runtime.gptCreditsMilli / 1000 : 0;
+  const todayUsage = status?.runtime.gptToday;
+  const todayCredits = todayUsage ? todayUsage.creditsMilli / 1000 : 0;
 
   return (
     <div className='space-y-4 border-t pt-4'>
@@ -266,7 +285,7 @@ export function DevinAuthPanel({ form, channelId }: DevinAuthPanelProps) {
             <div className='text-sm font-medium md:col-span-2 md:pt-2 md:text-right'>{t('channels.dialogs.devin.runtime.title')}</div>
             <div className='space-y-2 md:col-span-6'>
               <div className='flex flex-wrap items-center gap-2'>
-                <Button type='button' variant='outline' size='sm' disabled={statusLoading} onClick={() => void loadStatus()}>
+                <Button type='button' variant='outline' size='sm' disabled={statusLoading} onClick={() => void loadStatus(true)}>
                   <RefreshCw className='mr-1.5 h-3.5 w-3.5' />
                   {t('channels.dialogs.devin.runtime.refresh')}
                 </Button>
@@ -282,6 +301,14 @@ export function DevinAuthPanel({ form, channelId }: DevinAuthPanelProps) {
               </div>
               {status && (
                 <div className='bg-muted/40 space-y-1 rounded-md border p-3 text-xs'>
+                  {(status.runtime.plan || status.runtime.chatgptPlanStatus) && (
+                    <div>
+                      {t('channels.dialogs.devin.runtime.planSummary', {
+                        plan: status.runtime.plan || '-',
+                        chatgptStatus: status.runtime.chatgptPlanStatus || '-',
+                      })}
+                    </div>
+                  )}
                   <div>
                     {t('channels.dialogs.devin.runtime.routingSummary', {
                       plan: status.runtime.chatgptPlan,
@@ -289,12 +316,29 @@ export function DevinAuthPanel({ form, channelId }: DevinAuthPanelProps) {
                       aborted: status.runtime.aborted,
                     })}
                   </div>
+                  {todayUsage && todayUsage.requests > 0 && (
+                    <div>
+                      {t('channels.dialogs.devin.runtime.gptTodaySummary', {
+                        requests: todayUsage.requests,
+                        credits: todayCredits.toFixed(1),
+                        usd: (todayCredits * 0.04).toFixed(2),
+                      })}
+                    </div>
+                  )}
                   {status.runtime.gptRequests > 0 && (
                     <div>
                       {t('channels.dialogs.devin.runtime.gptSummary', {
                         requests: status.runtime.gptRequests,
                         credits: credits.toFixed(1),
                         usd: (credits * 0.04).toFixed(2),
+                      })}
+                    </div>
+                  )}
+                  {((status.runtime.failures ?? 0) > 0 || status.runtime.lastError) && (
+                    <div className='text-muted-foreground'>
+                      {t('channels.dialogs.devin.runtime.failuresSummary', {
+                        failures: status.runtime.failures ?? 0,
+                        error: status.runtime.lastError || '-',
                       })}
                     </div>
                   )}
