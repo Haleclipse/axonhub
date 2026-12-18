@@ -99,6 +99,15 @@ func reportedModel(body []byte, format llm.APIFormat, eventType string, stream b
 		if stream && eventType == "finish-step" {
 			return jsonModel(body, "response.modelId")
 		}
+	case llm.APIFormatDevinChat:
+		// The Connect decoder emits JSON frame events whose usage records carry
+		// the upstream model_uid; aggregated non-stream bodies carry model.
+		if !stream {
+			return jsonModel(body, "model")
+		}
+		if eventType == "frame" {
+			return jsonModel(body, "usage.0.model_uid")
+		}
 	case llm.APIFormatOpenAIChatCompletion, llm.APIFormatOpenAICompletion, llm.APIFormatOllamaChat:
 		// Cline wraps an OpenAI-compatible response in a success/data envelope.
 		if gjson.GetBytes(body, "success").Type == gjson.True {

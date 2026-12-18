@@ -1,0 +1,479 @@
+// 职责: Devin Connect-RPC GetChatMessage 的 outbound transformer 与自定义执行器（在线编码、content-policy 重试、401 复核、非流式聚合）。
+// 关联文件:
+//   llm/transformer/devin/request.go
+//   llm/transformer/devin/wire.go
+//   llm/transformer/devin/connect.go
+//   llm/transformer/devin/decoder.go
+//   llm/transformer/devin/stream.go
+// 注意事项:
+//   TransformRequest 将 JSON ChatRequest 放入 Body 以确保数据库 jsonb 落库与日志可读；
+//   真正发往上游时由 devinExecutor 编码为 Connect+protobuf 二进制帧。
+//   认证头必须使用原始 "Basic <token>-<token>"（不做 base64），不可改用 httpclient.AuthTypeBasic。
+//   非流式请求在执行器内走 DoStream 并聚合成统一 JSON 响应体。
+
+package devin
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/looplj/axonhub/llm"
+	"github.com/looplj/axonhub/llm/auth"
+	"github.com/looplj/axonhub/llm/httpclient"
+	"github.com/looplj/axonhub/llm/pipeline"
+	"github.com/looplj/axonhub/llm/streams"
+	"github.com/looplj/axonhub/llm/transformer"
+)
+
+// TokenCheckResult describes the outcome of verifying a suspect 401 via GetUserStatus.
+type TokenCheckResult string
+
+const (
+	TokenCheckValid   TokenCheckResult = "valid"
+	TokenCheckInvalid TokenCheckResult = "invalid"
+	TokenCheckUnknown TokenCheckResult = "unknown"
+)
+
+// Config configures a Devin outbound transformer.
+type Config struct {
+	BaseURL          string
+	ClientVersion    string
+	FallbackMode     FallbackMode
+	FallbackCooldown time.Duration
+	APIKeyProvider   auth.APIKeyProvider
+	SessionState     *SessionState
+	// OnFallback is invoked when a gpt-* reply reports api_provider != 87.
+	OnFallback func(ctx context.Context, ev FallbackEvent)
+	// OnTokenVerified is invoked after GetUserStatus double-checks a chat 401/unauthenticated.
+	OnTokenVerified func(ctx context.Context, result TokenCheckResult, err error)
+}
+
+// OutboundTransformer implements transformer.Outbound for Devin GetChatMessage.
+type OutboundTransformer struct {
+	baseURL          string
+	chatURL          string
+	userStatusURL    string
+	clientVersion    string
+	fallbackMode     FallbackMode
+	fallbackCooldown time.Duration
+	apiKeyProvider   auth.APIKeyProvider
+	state            *SessionState
+	onFallback       func(ctx context.Context, ev FallbackEvent)
+	onTokenVerified  func(ctx context.Context, result TokenCheckResult, err error)
+}
+
+var (
+	_ transformer.Outbound               = (*OutboundTransformer)(nil)
+	_ pipeline.ChannelCustomizedExecutor = (*OutboundTransformer)(nil)
+)
+
+// NewOutboundTransformerWithConfig creates a Devin outbound transformer.
+func NewOutboundTransformerWithConfig(cfg *Config) (transformer.Outbound, error) {
+	if cfg == nil {
+		return nil, errors.New("config is required for Devin transformer")
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	if cfg.APIKeyProvider == nil {
+		return nil, errors.New("API key provider is required for Devin transformer")
+	}
+	clientVersion := strings.TrimSpace(cfg.ClientVersion)
+	if clientVersion == "" {
+		clientVersion = DefaultClientVersion
+	}
+	mode := cfg.FallbackMode
+	if mode != FallbackModeLenient {
+		mode = FallbackModeStrict
+	}
+	cooldown := cfg.FallbackCooldown
+	if cooldown <= 0 {
+		cooldown = DefaultFallbackCooldown
+	}
+	state := cfg.SessionState
+	if state == nil {
+		state = NewSessionState()
+	}
+
+	rawBase, rawURL := strings.CutSuffix(baseURL, "##")
+	rawBase = strings.TrimRight(rawBase, "/")
+	return &OutboundTransformer{
+		baseURL:          rawBase,
+		chatURL:          transformer.BuildRequestURL(rawBase, "", ChatPath, "", rawURL),
+		userStatusURL:    transformer.BuildRequestURL(rawBase, "", UserStatusPath, "", rawURL),
+		clientVersion:    clientVersion,
+		fallbackMode:     mode,
+		fallbackCooldown: cooldown,
+		apiKeyProvider:   cfg.APIKeyProvider,
+		state:            state,
+		onFallback:       cfg.OnFallback,
+		onTokenVerified:  cfg.OnTokenVerified,
+	}, nil
+}
+
+func (t *OutboundTransformer) APIFormat() llm.APIFormat {
+	return llm.APIFormatDevinChat
+}
+
+func (t *OutboundTransformer) accountKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.Request) (*httpclient.Request, error) {
+	token := strings.TrimSpace(t.apiKeyProvider.Get(ctx))
+	accountKey := t.accountKey(token)
+
+	chatReq, err := buildChatRequest(llmReq, accountKey, t.state)
+	if err != nil {
+		if errors.Is(err, ErrUnsupportedAttachment) {
+			return nil, &llm.ResponseError{
+				StatusCode: http.StatusBadGateway,
+				Detail: llm.ErrorDetail{
+					Message: err.Error(),
+					Type:    string(FailureUnavailable),
+					Code:    "unsupported_input",
+				},
+			}
+		}
+		return nil, err
+	}
+
+	body, err := json.Marshal(chatReq)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal Devin chat request: %w", err)
+	}
+
+	headers := make(http.Header)
+	headers.Set("Content-Type", "application/json")
+	headers.Set("Accept", "*/*")
+	headers.Set("Connect-Protocol-Version", "1")
+	if token != "" {
+		// Raw Basic token pair without base64, matching the official Devin CLI.
+		headers.Set("Authorization", "Basic "+token+"-"+token)
+	}
+
+	return &httpclient.Request{
+		Method:        http.MethodPost,
+		URL:           t.chatURL,
+		Headers:       headers,
+		Body:          body,
+		RequestType:   llm.RequestTypeChat.String(),
+		APIFormat:     llm.APIFormatDevinChat.String(),
+		StreamDecoder: newConnectDecoder,
+	}, nil
+}
+
+func (t *OutboundTransformer) streamOptionsFromBody(ctx context.Context, body []byte, requestBytes int) (streamOptions, *ChatRequest, error) {
+	var chatReq ChatRequest
+	if err := json.Unmarshal(body, &chatReq); err != nil {
+		return streamOptions{}, nil, fmt.Errorf("invalid Devin chat request body: %w", err)
+	}
+	routes := make(map[string]ToolRouteKV, len(chatReq.ToolRoutes))
+	for _, r := range chatReq.ToolRoutes {
+		routes[r.WireName] = r
+	}
+	token := strings.TrimSpace(t.apiKeyProvider.Get(ctx))
+	opts := streamOptions{
+		model:        chatReq.Model,
+		accountKey:   t.accountKey(token),
+		strict:       t.fallbackMode == FallbackModeStrict,
+		planBilled:   chatReq.PlanBilled,
+		cooldown:     t.fallbackCooldown,
+		jsonOutput:   chatReq.JSONOutput,
+		jsonCheck:    chatReq.JSONCheck,
+		routes:       routes,
+		requestBytes: requestBytes,
+	}
+	if t.onFallback != nil {
+		opts.onFallback = func(ev FallbackEvent) {
+			t.onFallback(ctx, ev)
+		}
+	}
+	if t.onTokenVerified != nil {
+		opts.onTokenCheck = func(_ ClassifiedError) {
+			(&devinExecutor{transformer: t}).verifyToken(ctx)
+		}
+	}
+	return opts, &chatReq, nil
+}
+
+func (t *OutboundTransformer) TransformResponse(_ context.Context, httpResp *httpclient.Response) (*llm.Response, error) {
+	if httpResp == nil {
+		return nil, errors.New("Devin response is nil")
+	}
+	var resp llm.Response
+	if err := json.Unmarshal(httpResp.Body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to decode aggregated Devin response: %w", err)
+	}
+	return &resp, nil
+}
+
+func (t *OutboundTransformer) TransformStream(ctx context.Context, req *httpclient.Request, stream streams.Stream[*httpclient.StreamEvent]) (streams.Stream[*llm.Response], error) {
+	opts, _, err := t.streamOptionsFromBody(ctx, req.Body, len(req.Body))
+	if err != nil {
+		return nil, err
+	}
+	return transformEventStream(opts, stream), nil
+}
+
+func (t *OutboundTransformer) AggregateStreamChunks(ctx context.Context, req *httpclient.Request, chunks []*httpclient.StreamEvent) ([]byte, llm.ResponseMeta, error) {
+	opts := streamOptions{strict: t.fallbackMode == FallbackModeStrict, cooldown: t.fallbackCooldown}
+	if req != nil && len(req.Body) > 0 {
+		if parsed, _, err := t.streamOptionsFromBody(ctx, req.Body, len(req.Body)); err == nil {
+			opts = parsed
+		}
+	}
+	resp, meta, err := aggregateEvents(opts, chunks)
+	if err != nil {
+		return nil, llm.ResponseMeta{}, err
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		return nil, llm.ResponseMeta{}, fmt.Errorf("failed to marshal aggregated Devin response: %w", err)
+	}
+	return body, meta, nil
+}
+
+func (t *OutboundTransformer) TransformError(ctx context.Context, httpErr *httpclient.Error) *llm.ResponseError {
+	if httpErr == nil {
+		return nil
+	}
+	classified := ClassifyHTTP(httpErr.StatusCode, httpErr.Body, 0, ParseRetryAfter(httpErr.Headers))
+	if classified.TokenSuspect && t.onTokenVerified != nil {
+		(&devinExecutor{transformer: t}).verifyToken(ctx)
+	}
+	return classified.ToResponseError()
+}
+
+func (t *OutboundTransformer) CustomizeExecutor(base pipeline.Executor) pipeline.Executor {
+	return &devinExecutor{transformer: t, base: base}
+}
+
+type devinExecutor struct {
+	transformer *OutboundTransformer
+	base        pipeline.Executor
+}
+
+func (e *devinExecutor) prepareWireRequest(ctx context.Context, req *httpclient.Request, chatReq *ChatRequest, moveSystem bool) (*httpclient.Request, int) {
+	token := strings.TrimSpace(e.transformer.apiKeyProvider.Get(ctx))
+	cloneReq := *chatReq
+	if moveSystem {
+		cloneReq.MoveSystemIntoUser()
+	}
+	id := Identity{
+		ClientVersion: e.transformer.clientVersion,
+		Token:         token,
+		OS:            clientOSLinux,
+		Fingerprint:   DeviceFingerprint(e.transformer.accountKey(token)),
+	}
+	protoBytes := EncodeChatRequest(id, &cloneReq)
+	framed := encodeConnectFrame(protoBytes)
+
+	wire := *req
+	wire.Body = framed
+	wire.Headers = req.Headers.Clone()
+	if wire.Headers == nil {
+		wire.Headers = make(http.Header)
+	}
+	wire.Headers.Set("Content-Type", "application/connect+proto")
+	wire.Headers.Set("Connect-Protocol-Version", "1")
+	wire.Headers.Set("Accept", "*/*")
+	if token != "" {
+		wire.Headers.Set("Authorization", "Basic "+token+"-"+token)
+	}
+	if traceHex, err := randomHex(16); err == nil {
+		if spanHex, err := randomHex(8); err == nil {
+			wire.Headers.Set("Sentry-Trace", traceHex+"-"+spanHex+"-1")
+		}
+	}
+	wire.StreamDecoder = newConnectDecoder
+	return &wire, len(protoBytes)
+}
+
+func (e *devinExecutor) DoStream(ctx context.Context, req *httpclient.Request) (streams.Stream[*httpclient.StreamEvent], error) {
+	opts, chatReq, err := e.transformer.streamOptionsFromBody(ctx, req.Body, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	alreadyMoved := e.transformer.state.SystemInUser(chatReq.PolicyKey)
+	wireReq, protoLen := e.prepareWireRequest(ctx, req, chatReq, alreadyMoved)
+	opts.requestBytes = protoLen
+
+	stream, err := e.base.DoStream(ctx, wireReq)
+	if err != nil {
+		var httpErr *httpclient.Error
+		if errors.As(err, &httpErr) {
+			classified := ClassifyHTTP(httpErr.StatusCode, httpErr.Body, protoLen, ParseRetryAfter(httpErr.Headers))
+			if classified.TokenSuspect {
+				e.verifyTokenAsync(ctx, httpErr)
+			}
+			return nil, classified.ToResponseError()
+		}
+		return nil, err
+	}
+	return stream, nil
+}
+
+func (e *devinExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error) {
+	opts, chatReq, err := e.transformer.streamOptionsFromBody(ctx, req.Body, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	runOnce := func(moveSystem bool) ([]*httpclient.StreamEvent, int, error) {
+		wireReq, protoLen := e.prepareWireRequest(ctx, req, chatReq, moveSystem)
+		stream, err := e.base.DoStream(ctx, wireReq)
+		if err != nil {
+			var httpErr *httpclient.Error
+			if errors.As(err, &httpErr) {
+				classified := ClassifyHTTP(httpErr.StatusCode, httpErr.Body, protoLen, ParseRetryAfter(httpErr.Headers))
+				if classified.TokenSuspect {
+					e.verifyTokenAsync(ctx, httpErr)
+				}
+				return nil, protoLen, classified.ToResponseError()
+			}
+			return nil, protoLen, err
+		}
+		defer func() { _ = stream.Close() }()
+
+		var events []*httpclient.StreamEvent
+		for stream.Next() {
+			events = append(events, stream.Current())
+		}
+		if err := stream.Err(); err != nil {
+			return nil, protoLen, err
+		}
+		return events, protoLen, nil
+	}
+
+	alreadyMoved := e.transformer.state.SystemInUser(chatReq.PolicyKey)
+	events, protoLen, err := runOnce(alreadyMoved)
+	if err != nil {
+		return nil, err
+	}
+
+	opts.requestBytes = protoLen
+	resp, _, aggErr := aggregateEvents(opts, events)
+	if aggErr != nil {
+		// One-shot content policy retry with system_prompt moved into the first user turn.
+		var respErr *llm.ResponseError
+		if !alreadyMoved && errors.As(aggErr, &respErr) && respErr.Detail.Code == "permission_denied" &&
+			strings.Contains(strings.ToLower(respErr.Detail.Message), "content policy") {
+			events2, protoLen2, err2 := runOnce(true)
+			if err2 == nil {
+				opts.requestBytes = protoLen2
+				if resp2, _, aggErr2 := aggregateEvents(opts, events2); aggErr2 == nil {
+					e.transformer.state.MarkSystemInUser(chatReq.PolicyKey)
+					resp = resp2
+					aggErr = nil
+				}
+			}
+		}
+	}
+	if aggErr != nil {
+		var fbErr *FallbackError
+		if errors.As(aggErr, &fbErr) {
+			return nil, fbErr.ToResponseError()
+		}
+		var tsErr *tokenSuspectError
+		if errors.As(aggErr, &tsErr) {
+			e.verifyToken(ctx)
+			return nil, tsErr.classified.ToResponseError()
+		}
+		return nil, aggErr
+	}
+
+	body, err := json.Marshal(resp)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal Devin aggregated response: %w", err)
+	}
+	return &httpclient.Response{
+		StatusCode: http.StatusOK,
+		Headers:    http.Header{"Content-Type": []string{"application/json"}},
+		Body:       body,
+	}, nil
+}
+
+func (e *devinExecutor) verifyToken(ctx context.Context) {
+	if e.transformer.onTokenVerified == nil {
+		return
+	}
+	token := strings.TrimSpace(e.transformer.apiKeyProvider.Get(ctx))
+	_, statusCode, err := FetchUserStatus(ctx, nil, e.transformer.baseURL, token, e.transformer.clientVersion, e.transformer.accountKey(token))
+	if statusCode == http.StatusUnauthorized {
+		e.transformer.onTokenVerified(ctx, TokenCheckInvalid, err)
+		return
+	}
+	if err == nil && statusCode == http.StatusOK {
+		e.transformer.onTokenVerified(ctx, TokenCheckValid, nil)
+		return
+	}
+	e.transformer.onTokenVerified(ctx, TokenCheckUnknown, err)
+}
+
+func (e *devinExecutor) verifyTokenAsync(ctx context.Context, _ *httpclient.Error) {
+	e.verifyToken(ctx)
+}
+
+// FetchUserStatus calls Devin's unary GetUserStatus endpoint (application/proto, no Connect envelope).
+func FetchUserStatus(ctx context.Context, httpClient *http.Client, baseURL, token, clientVersion, accountKey string) (UserStatus, int, error) {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 20 * time.Second}
+	}
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	if clientVersion == "" {
+		clientVersion = DefaultClientVersion
+	}
+	if accountKey == "" {
+		sum := sha256.Sum256([]byte(token))
+		accountKey = hex.EncodeToString(sum[:8])
+	}
+	reqBytes := EncodeUserStatusRequest(Identity{
+		ClientVersion: clientVersion,
+		Token:         token,
+		OS:            clientOSLinux,
+		Fingerprint:   DeviceFingerprint(accountKey),
+	})
+	url := strings.TrimRight(baseURL, "/") + UserStatusPath
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBytes))
+	if err != nil {
+		return UserStatus{}, 0, err
+	}
+	httpReq.Header.Set("Authorization", "Basic "+token+"-"+token)
+	httpReq.Header.Set("Content-Type", "application/proto")
+	httpReq.Header.Set("Connect-Protocol-Version", "1")
+	httpReq.Header.Set("Accept", "*/*")
+
+	resp, err := httpClient.Do(httpReq)
+	if err != nil {
+		return UserStatus{}, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return UserStatus{}, resp.StatusCode, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return UserStatus{}, resp.StatusCode, fmt.Errorf("GetUserStatus returned HTTP %d", resp.StatusCode)
+	}
+	status := ParseUserStatus(data)
+	if status.Plan == "" {
+		return status, resp.StatusCode, errors.New("GetUserStatus returned HTTP 200 without a plan")
+	}
+	return status, resp.StatusCode, nil
+}

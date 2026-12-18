@@ -102,6 +102,13 @@ const (
 	// configurable format list.
 	APIFormatCommandCodeGenerate APIFormat = "commandcode/generate"
 
+	// APIFormatDevinChat is Devin's Connect-RPC GetChatMessage protocol.
+	// TransformRequest emits a JSON-safe wire representation; the outbound
+	// executor encodes it to Connect+protobuf on the wire. It is a
+	// provider-only default endpoint and is intentionally absent from the
+	// configurable format list.
+	APIFormatDevinChat APIFormat = "devin/chat"
+
 	// APIFormatModelScopeImage is the ModelScope-native image protocol. ModelScope
 	// serves image generation and image editing on one async endpoint, so a single
 	// provider format covers both directions. It is a provider-only default
@@ -144,6 +151,7 @@ func AllAPIFormats() []APIFormat {
 		APIFormatZenmuxVideo,
 		APIFormatModelScopeImage,
 		APIFormatCommandCodeGenerate,
+		APIFormatDevinChat,
 		APIFormatOpenAIRealtimeWebSocket,
 		APIFormatOpenAIRealtime,
 		APIFormatQwenRealtimeWebSocket,

@@ -18,6 +18,7 @@ func CapableAPIFormats(requestType RequestType) map[string]struct{} {
 			APIFormatGeminiInteractions.String():      {},
 			APIFormatOllamaChat.String():              {},
 			APIFormatCommandCodeGenerate.String():     {},
+			APIFormatDevinChat.String():               {},
 		}
 	case RequestTypeCompact:
 		return map[string]struct{}{
