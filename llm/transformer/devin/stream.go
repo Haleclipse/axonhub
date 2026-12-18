@@ -44,6 +44,18 @@ type FallbackEvent struct {
 	Cooldown    time.Duration
 }
 
+// ReplyEvent reports completion metrics for a Devin reply (provider & token usage).
+type ReplyEvent struct {
+	Model            string
+	PlanBilled       bool
+	ProviderSeen     bool
+	APIProvider      uint64
+	InputTokens      uint64
+	CacheReadTokens  uint64
+	CacheWriteTokens uint64
+	OutputTokens     uint64
+}
+
 type streamOptions struct {
 	model        string
 	accountKey   string
@@ -56,6 +68,7 @@ type streamOptions struct {
 	requestBytes int
 	onFallback   func(FallbackEvent)
 	onTokenCheck func(ClassifiedError)
+	onReply      func(ReplyEvent)
 }
 
 type liveToolCall struct {
@@ -533,6 +546,28 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 	resp.Choices[0].FinishReason = &finishReason
 	resp.Usage = convertDevinUsage(p.usage)
 	out = append(out, resp)
+
+	if p.opts.onReply != nil {
+		ev := ReplyEvent{
+			Model:        p.opts.model,
+			PlanBilled:   p.opts.planBilled,
+			ProviderSeen: p.providerSeen,
+			APIProvider:  p.provider,
+		}
+		if p.usage.InputTokens != nil {
+			ev.InputTokens = *p.usage.InputTokens
+		}
+		if p.usage.CacheReadTokens != nil {
+			ev.CacheReadTokens = *p.usage.CacheReadTokens
+		}
+		if p.usage.CacheWriteTokens != nil {
+			ev.CacheWriteTokens = *p.usage.CacheWriteTokens
+		}
+		if p.usage.OutputTokens != nil {
+			ev.OutputTokens = *p.usage.OutputTokens
+		}
+		p.opts.onReply(ev)
+	}
 
 	return out, nil
 }

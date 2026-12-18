@@ -55,6 +55,8 @@ type Config struct {
 	OnFallback func(ctx context.Context, ev FallbackEvent)
 	// OnTokenVerified is invoked after GetUserStatus double-checks a chat 401/unauthenticated.
 	OnTokenVerified func(ctx context.Context, result TokenCheckResult, err error)
+	// OnReply is invoked when a reply finishes with usage and api_provider metrics.
+	OnReply func(ctx context.Context, ev ReplyEvent)
 }
 
 // OutboundTransformer implements transformer.Outbound for Devin GetChatMessage.
@@ -69,6 +71,7 @@ type OutboundTransformer struct {
 	state            *SessionState
 	onFallback       func(ctx context.Context, ev FallbackEvent)
 	onTokenVerified  func(ctx context.Context, result TokenCheckResult, err error)
+	onReply          func(ctx context.Context, ev ReplyEvent)
 }
 
 var (
@@ -118,6 +121,7 @@ func NewOutboundTransformerWithConfig(cfg *Config) (transformer.Outbound, error)
 		state:            state,
 		onFallback:       cfg.OnFallback,
 		onTokenVerified:  cfg.OnTokenVerified,
+		onReply:          cfg.OnReply,
 	}, nil
 }
 
@@ -203,6 +207,11 @@ func (t *OutboundTransformer) streamOptionsFromBody(ctx context.Context, body []
 	if t.onTokenVerified != nil {
 		opts.onTokenCheck = func(_ ClassifiedError) {
 			(&devinExecutor{transformer: t}).verifyToken(ctx)
+		}
+	}
+	if t.onReply != nil {
+		opts.onReply = func(ev ReplyEvent) {
+			t.onReply(ctx, ev)
 		}
 	}
 	return opts, &chatReq, nil

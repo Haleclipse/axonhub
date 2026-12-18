@@ -99,4 +99,23 @@ func TestDevinRuntimePauseFallbackAndTokenChecks(t *testing.T) {
 	snap = GetDevinRuntimeSnapshot(channelID)
 	require.Equal(t, "token_invalid", snap.PauseReason)
 	require.WithinDuration(t, time.Now().Add(24*time.Hour), *snap.PausedUntil, 5*time.Second)
+
+	// Plan reply updates ChatGPT plan count and estimated credits.
+	recordDevinReply(channelID, devin.ReplyEvent{
+		Model:           "gpt-6.3-astra",
+		PlanBilled:      true,
+		ProviderSeen:    true,
+		APIProvider:     devin.ProviderChatGPTPlan,
+		InputTokens:     500_000,
+		CacheReadTokens: 500_000,
+		OutputTokens:    100_000,
+	})
+	snap = GetDevinRuntimeSnapshot(channelID)
+	require.Equal(t, int64(1), snap.ChatGPTPlan)
+	require.Equal(t, int64(1), snap.GPTRequests)
+	require.Equal(t, uint64(1_000_000), snap.GPTInputTokens)
+	require.Equal(t, uint64(500_000), snap.GPTCacheReadTokens)
+	require.Equal(t, uint64(100_000), snap.GPTOutputTokens)
+	require.Equal(t, devin.EstimateCreditsMilli("gpt-6.3-astra", 1_000_000, 500_000, 100_000), snap.GPTCreditsMilli)
+	require.NotNil(t, snap.GPTSinceAt)
 }

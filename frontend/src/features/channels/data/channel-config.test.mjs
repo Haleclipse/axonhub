@@ -592,3 +592,32 @@ test('Image pruning transform options are wired across schema, GraphQL queries, 
     assert.ok(typeof zh[key] === 'string' && zh[key].trim().length > 0, `zh-CN missing ${key}`);
   }
 });
+
+test('Devin exposes channel type, default models, settings, quota typing, and locales', () => {
+  const schema = read('features/channels/data/schema.ts');
+  const channelsConfig = read('features/channels/data/config_channels.ts');
+  const providersConfig = read('features/channels/data/config_providers.ts');
+  const systemQuotas = read('features/system/data/quotas.ts');
+  const channelsGql = read('features/channels/data/channels.ts');
+
+  assert.match(schema, /apiFormatSchema[\s\S]*'devin\/chat'/);
+  assert.match(schema, /channelTypeSchema[\s\S]*'devin'/);
+  assert.match(schema, /channelSettingsSchema[\s\S]*devin:\s*channelDevinSettingsSchema/);
+  assert.match(channelsConfig, /devin:\s*{[\s\S]*baseURL:\s*'https:\/\/server\.codeium\.com'[\s\S]*apiFormat:\s*'devin\/chat'/);
+  assert.match(channelsConfig, /'swe-2\.1'/);
+  assert.match(providersConfig, /devin:\s*{[\s\S]*channelTypes:\s*\['devin'\]/);
+  assert.match(systemQuotas, /type:\s*'devin';[\s\S]*quotaData:\s*ProviderDevinQuotaData/);
+  assert.ok((channelsGql.match(/devin \{ fallbackMode fallbackCooldownMinutes clientVersion pausedUntil pauseReason \}/g) || []).length >= 9);
+
+  for (const locale of ['en', 'zh-CN']) {
+    const channels = parseLocale(locale);
+    const system = JSON.parse(read(`locales/${locale}/system.json`));
+    assert.equal(channels['channels.types.devin'], 'Devin');
+    assert.equal(channels['channels.providers.devin'], 'Devin');
+    assert.ok(channels['channels.dialogs.fields.apiFormat.formats.devin/chat']);
+    assert.ok(channels['channels.dialogs.fields.devin.fallbackMode.label']);
+    assert.ok(system['quota.label.devin.overage_balance']);
+    assert.ok(system['quota.label.devin.on_demand_spent']);
+    assert.ok(system['system.quota.collection.providers.devin']);
+  }
+});

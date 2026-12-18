@@ -539,6 +539,18 @@ export type ProviderOllamaQuotaData = ProviderQuotaDataCommon & {
   };
 };
 
+export type ProviderDevinQuotaData = ProviderQuotaDataCommon & {
+  weekly_percentage?: number;
+  weekly_reset_at?: string;
+  daily_percentage?: number;
+  daily_reset_at?: string;
+  hide_daily?: boolean;
+  overage_balance?: number;
+  on_demand_spent?: number;
+  cycle_start?: string;
+  cycle_end?: string;
+};
+
 /**
  * A single limit window as normalized by the backend and stashed under
  * `quotaData._limits`. `periodCost` is the money the window has spent, and
@@ -997,6 +1009,12 @@ export type ProviderQuotaChannel = {
         quotaData: ProviderQuotaDataCommon;
       };
     }
+  | {
+      type: 'devin';
+      quotaStatus: {
+        quotaData: ProviderDevinQuotaData;
+      };
+    }
 );
 
 type ProviderQuotaStatusNode = {
@@ -1310,6 +1328,13 @@ function parseChannelNode(node: QueryChannelNodeWithQuota): ProviderQuotaChannel
       ...base,
       type: node.type as 'ollama' | 'ollama_anthropic',
       quotaStatus: { ...base.quotaStatus, quotaData: node.providerQuotaStatus.quotaData as ProviderOllamaQuotaData },
+    };
+  }
+  if (node.type === 'devin') {
+    return {
+      ...base,
+      type: 'devin',
+      quotaStatus: { ...base.quotaStatus, quotaData: node.providerQuotaStatus.quotaData as ProviderDevinQuotaData },
     };
   }
   return {

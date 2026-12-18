@@ -28,28 +28,42 @@ import (
 
 // DevinRuntimeSnapshot captures per-channel fallback & pause stats for diagnostics and quota UI.
 type DevinRuntimeSnapshot struct {
-	PausedUntil   *time.Time `json:"pausedUntil,omitempty"`
-	PauseReason   string     `json:"pauseReason,omitempty"`
-	ChatGPTPlan   int64      `json:"chatgptPlan"`
-	DevinCredits  int64      `json:"devinCredits"`
-	OtherProvider int64      `json:"otherProvider"`
-	Aborted       int64      `json:"aborted"`
-	LastProvider  uint64     `json:"lastProvider"`
-	LastAt        *time.Time `json:"lastAt,omitempty"`
-	LastFallback  *time.Time `json:"lastFallbackAt,omitempty"`
+	PausedUntil         *time.Time `json:"pausedUntil,omitempty"`
+	PauseReason         string     `json:"pauseReason,omitempty"`
+	ChatGPTPlan         int64      `json:"chatgptPlan"`
+	DevinCredits        int64      `json:"devinCredits"`
+	OtherProvider       int64      `json:"otherProvider"`
+	Aborted             int64      `json:"aborted"`
+	LastProvider        uint64     `json:"lastProvider"`
+	LastAt              *time.Time `json:"lastAt,omitempty"`
+	LastFallback        *time.Time `json:"lastFallbackAt,omitempty"`
+	GPTRequests         int64      `json:"gptRequests"`
+	GPTInputTokens      uint64     `json:"gptInputTokens"`
+	GPTCacheReadTokens  uint64     `json:"gptCacheReadTokens"`
+	GPTCacheWriteTokens uint64     `json:"gptCacheWriteTokens"`
+	GPTOutputTokens     uint64     `json:"gptOutputTokens"`
+	GPTCreditsMilli     uint64     `json:"gptCreditsMilli"`
+	GPTSinceAt          *time.Time `json:"gptSinceAt,omitempty"`
 }
 
 type devinChannelRuntime struct {
-	session       *devin.SessionState
-	pausedUntil   time.Time
-	pauseReason   string
-	chatgptPlan   int64
-	devinCredits  int64
-	otherProvider int64
-	aborted       int64
-	lastProvider  uint64
-	lastAt        time.Time
-	lastFallback  time.Time
+	session             *devin.SessionState
+	pausedUntil         time.Time
+	pauseReason         string
+	chatgptPlan         int64
+	devinCredits        int64
+	otherProvider       int64
+	aborted             int64
+	lastProvider        uint64
+	lastAt              time.Time
+	lastFallback        time.Time
+	gptRequests         int64
+	gptInputTokens      uint64
+	gptCacheReadTokens  uint64
+	gptCacheWriteTokens uint64
+	gptOutputTokens     uint64
+	gptCreditsMilli     uint64
+	gptSinceAt          time.Time
 }
 
 var (
@@ -119,12 +133,18 @@ func GetDevinRuntimeSnapshot(channelID int) DevinRuntimeSnapshot {
 		return DevinRuntimeSnapshot{}
 	}
 	snap := DevinRuntimeSnapshot{
-		PauseReason:   rt.pauseReason,
-		ChatGPTPlan:   rt.chatgptPlan,
-		DevinCredits:  rt.devinCredits,
-		OtherProvider: rt.otherProvider,
-		Aborted:       rt.aborted,
-		LastProvider:  rt.lastProvider,
+		PauseReason:         rt.pauseReason,
+		ChatGPTPlan:         rt.chatgptPlan,
+		DevinCredits:        rt.devinCredits,
+		OtherProvider:       rt.otherProvider,
+		Aborted:             rt.aborted,
+		LastProvider:        rt.lastProvider,
+		GPTRequests:         rt.gptRequests,
+		GPTInputTokens:      rt.gptInputTokens,
+		GPTCacheReadTokens:  rt.gptCacheReadTokens,
+		GPTCacheWriteTokens: rt.gptCacheWriteTokens,
+		GPTOutputTokens:     rt.gptOutputTokens,
+		GPTCreditsMilli:     rt.gptCreditsMilli,
 	}
 	if !rt.pausedUntil.IsZero() {
 		t := rt.pausedUntil
@@ -137,6 +157,10 @@ func GetDevinRuntimeSnapshot(channelID int) DevinRuntimeSnapshot {
 	if !rt.lastFallback.IsZero() {
 		t := rt.lastFallback
 		snap.LastFallback = &t
+	}
+	if !rt.gptSinceAt.IsZero() {
+		t := rt.gptSinceAt
+		snap.GPTSinceAt = &t
 	}
 	return snap
 }
@@ -166,6 +190,39 @@ func recordDevinFallback(channelID int, ev devin.FallbackEvent) {
 		rt.pausedUntil = until
 		rt.pauseReason = string(devin.PauseReasonFallback)
 	}
+}
+
+func recordDevinReply(channelID int, ev devin.ReplyEvent) {
+	now := time.Now()
+	devinRuntimeMu.Lock()
+	defer devinRuntimeMu.Unlock()
+	rt := getOrCreateDevinRuntime(channelID)
+	rt.lastAt = now
+	if ev.ProviderSeen {
+		rt.lastProvider = ev.APIProvider
+		if ev.PlanBilled && ev.APIProvider == devin.ProviderChatGPTPlan {
+			rt.chatgptPlan++
+			if rt.gptSinceAt.IsZero() {
+				rt.gptSinceAt = now
+			}
+			totalInput := ev.InputTokens + ev.CacheReadTokens + ev.CacheWriteTokens
+			rt.gptRequests++
+			rt.gptInputTokens += totalInput
+			rt.gptCacheReadTokens += ev.CacheReadTokens
+			rt.gptCacheWriteTokens += ev.CacheWriteTokens
+			rt.gptOutputTokens += ev.OutputTokens
+			rt.gptCreditsMilli += devin.EstimateCreditsMilli(ev.Model, totalInput, ev.CacheReadTokens, ev.OutputTokens)
+		}
+	}
+}
+
+// SetDevinRuntimePause pauses routing for channelID until until with the given reason.
+func SetDevinRuntimePause(channelID int, until time.Time, reason string) {
+	devinRuntimeMu.Lock()
+	defer devinRuntimeMu.Unlock()
+	rt := getOrCreateDevinRuntime(channelID)
+	rt.pausedUntil = until
+	rt.pauseReason = reason
 }
 
 func recordDevinTokenCheck(channelID int, result devin.TokenCheckResult) {
@@ -246,6 +303,9 @@ func buildDevinOutbound(ch *Channel, baseURL string) (transformer.Outbound, erro
 				log.String("result", string(result)),
 				log.Cause(err),
 			)
+		},
+		OnReply: func(_ context.Context, ev devin.ReplyEvent) {
+			recordDevinReply(channelID, ev)
 		},
 	})
 }

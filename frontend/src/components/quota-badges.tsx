@@ -66,6 +66,7 @@ import {
   isClineUnavailablePassQuotaData,
   ProviderCommandCodeQuotaData,
   CommandCodeQuotaWindow,
+  ProviderDevinQuotaData,
   ProviderOllamaQuotaData,
   resetChannelQuotaNow,
   checkProviderQuotas,
@@ -341,6 +342,9 @@ function getChannelPercentage(channel: ProviderQuotaChannel): number | undefined
         ? ((qd.credits.monthly_limit_usd - (qd.credits.monthly_remaining_usd ?? 0)) / qd.credits.monthly_limit_usd) * 100
         : 0
     );
+  } else if (channel.type === 'devin') {
+    const qd = channel.quotaStatus.quotaData as ProviderDevinQuotaData | undefined;
+    percentage = Math.max(qd?.weekly_percentage ?? 0, qd?.hide_daily ? 0 : (qd?.daily_percentage ?? 0));
   } else if (channel.type === 'moonshot_coding') {
     const qd = channel.quotaStatus.quotaData as ProviderKimiCodeQuotaData | undefined;
     percentage = Math.max(0, ...(qd?.rows ?? []).map((row) => (row.limit > 0 ? (row.used / row.limit) * 100 : 0)));
@@ -2384,6 +2388,88 @@ function QuotaRow({
         </div>
       )}
 
+      {channel.type === 'devin' && (
+        <div className='mt-3 space-y-3'>
+          {(() => {
+            const qd = channel.quotaStatus.quotaData as ProviderDevinQuotaData | undefined;
+            if (!qd) return null;
+
+            const currency = (val: number | null | undefined) =>
+              t('currencies.format', {
+                val: val ?? 0,
+                currency: 'USD',
+                locale: i18n.language === 'zh' ? 'zh-CN' : 'en-US',
+                minimumFractionDigits: 2,
+              });
+
+            const items: React.ReactNode[] = [];
+            const windows: Array<[string, number | undefined, string | undefined, string, number]> = [
+              ['weekly', qd.weekly_percentage, qd.weekly_reset_at, 'quota.window.weekly', 7 * 24 * 3600],
+              ['daily', qd.hide_daily ? undefined : qd.daily_percentage, qd.daily_reset_at, 'quota.window.daily', 24 * 3600],
+            ];
+
+            windows.forEach(([key, usedPct, resetAt, labelKey, windowSeconds]) => {
+              if (usedPct == null) return;
+              const pct = Math.max(0, Math.min(100, usedPct));
+              const durationPct = resetAt ? calcDurationPercent(windowSeconds, (new Date(resetAt).getTime() - Date.now()) / 1000) : undefined;
+              const resetText = resetAt ? formatTimeToReset(resetAt, pct === 0 ? undefined : pct) : '';
+              items.push(
+                <div key={key} className={items.length > 0 ? 'border-border/60 space-y-1.5 border-t border-dashed pt-3' : 'space-y-1.5'}>
+                  <div className='flex items-center justify-between text-xs'>
+                    <span className='text-muted-foreground font-medium'>{t(labelKey)}</span>
+                    <span className='text-foreground font-medium'>{t('quota.label.percent_used', { percent: Math.round(pct) })}</span>
+                  </div>
+                  <UsageTimeBar
+                    usagePercent={pct}
+                    durationPercent={durationPct}
+                    tooltip={
+                      <div className='space-y-0.5'>
+                        <div className='font-medium'>{t(labelKey)}</div>
+                        <div>{t('quota.label.percent_used', { percent: Math.round(pct) })}</div>
+                        {durationPct !== undefined && (
+                          <div>
+                            {t('quota.label.time_elapsed')}: {Math.round(durationPct)}%
+                          </div>
+                        )}
+                        {resetText && <div>{resetText}</div>}
+                      </div>
+                    }
+                  />
+                </div>
+              );
+            });
+
+            if (qd.overage_balance != null) {
+              items.push(
+                <div key='overage' className='border-border/60 flex items-center justify-between border-t border-dashed pt-3 text-xs'>
+                  <span className='text-muted-foreground font-medium'>{t('quota.label.devin.overage_balance')}</span>
+                  <span className='text-foreground font-medium'>{currency(qd.overage_balance)}</span>
+                </div>
+              );
+            }
+
+            if (qd.on_demand_spent != null) {
+              items.push(
+                <div key='on-demand' className='border-border/60 flex items-center justify-between border-t border-dashed pt-3 text-xs'>
+                  <span className='text-muted-foreground font-medium'>{t('quota.label.devin.on_demand_spent')}</span>
+                  <span className='text-foreground font-medium'>{currency(qd.on_demand_spent)}</span>
+                </div>
+              );
+            }
+
+            if (items.length === 0) {
+              items.push(
+                <div key='empty' className='text-muted-foreground bg-muted/40 rounded p-2 text-[11px]'>
+                  {t('quota.label.devin.no_windows')}
+                </div>
+              );
+            }
+
+            return items;
+          })()}
+        </div>
+      )}
+
       {channel.type === 'moonshot_coding' && (
         <div className='mt-3 space-y-3'>
           {(() => {
@@ -3464,6 +3550,9 @@ function getChannelCategory(channel: ProviderQuotaChannel, t: TranslateFn): Quot
   }
   if (isCommandCodeType(channelType)) {
     return { key: 'commandcode', label: t('channels.types.commandcode') || 'Command Code' };
+  }
+  if (channelType === 'devin') {
+    return { key: 'devin', label: t('channels.types.devin') || 'Devin' };
   }
   if (channelType === 'moonshot_coding') {
     return { key: 'moonshot_coding', label: t('channels.types.moonshot_coding') || 'Kimi Coding' };
