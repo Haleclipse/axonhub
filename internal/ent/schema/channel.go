@@ -112,6 +112,7 @@ func (Channel) Fields() []ent.Field {
 				"commandcode",
 				"commandcode_anthropic",
 				"commandcodes",
+				"devin",
 				"typesafe",
 				"cloudflare",
 			).

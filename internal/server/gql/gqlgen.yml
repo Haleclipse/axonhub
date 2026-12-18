@@ -92,6 +92,12 @@ models:
   ChannelRealtimeConfigInput:
     model:
       - github.com/looplj/axonhub/internal/objects.ChannelRealtimeConfig
+  ChannelDevinSettings:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelDevinSettings
+  ChannelDevinSettingsInput:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelDevinSettings
   ClaudeCodeSafeguardsSettings:
     model: github.com/looplj/axonhub/internal/server/biz.ClaudeCodeSafeguardsSettings
   ClaudeCodeSafeguardsConfig:

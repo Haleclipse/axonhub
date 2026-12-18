@@ -604,6 +604,11 @@ func (svc *ChannelService) createChannel(ctx context.Context, input ent.CreateCh
 			return nil, err
 		}
 	}
+	if input.Type == channel.TypeDevin {
+		if err := validateDevinBaseURL(lo.FromPtr(input.BaseURL)); err != nil {
+			return nil, err
+		}
+	}
 
 	if err := NormalizeAPIKeyAutoDisableRules(input.Policies); err != nil {
 		return nil, err
@@ -1100,6 +1105,11 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 	}
 	if effectiveType == channel.TypeCommandcodes {
 		if err := validateCommandCodesBaseURL(effectiveBaseURL); err != nil {
+			return nil, err
+		}
+	}
+	if effectiveType == channel.TypeDevin {
+		if err := validateDevinBaseURL(effectiveBaseURL); err != nil {
 			return nil, err
 		}
 	}

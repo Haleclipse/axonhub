@@ -472,6 +472,14 @@ type ComplexityRoot struct {
 		VertexServiceAccounts func(childComplexity int) int
 	}
 
+	ChannelDevinSettings struct {
+		ClientVersion           func(childComplexity int) int
+		FallbackCooldownMinutes func(childComplexity int) int
+		FallbackMode            func(childComplexity int) int
+		PauseReason             func(childComplexity int) int
+		PausedUntil             func(childComplexity int) int
+	}
+
 	ChannelEdge struct {
 		Cursor func(childComplexity int) int
 		Node   func(childComplexity int) int
@@ -672,6 +680,7 @@ type ComplexityRoot struct {
 		APIKeyStrategy              func(childComplexity int) int
 		AutoTrimedModelPrefixes     func(childComplexity int) int
 		BodyOverrideOperations      func(childComplexity int) int
+		Devin                       func(childComplexity int) int
 		ExtraModelPrefix            func(childComplexity int) int
 		HeaderOverrideOperations    func(childComplexity int) int
 		HideMappedModels            func(childComplexity int) int
@@ -4454,6 +4463,37 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.complexity.ChannelCredentials.VertexServiceAccounts(childComplexity), true
 
+	case "ChannelDevinSettings.clientVersion":
+		if e.complexity.ChannelDevinSettings.ClientVersion == nil {
+			break
+		}
+
+		return e.complexity.ChannelDevinSettings.ClientVersion(childComplexity), true
+	case "ChannelDevinSettings.fallbackCooldownMinutes":
+		if e.complexity.ChannelDevinSettings.FallbackCooldownMinutes == nil {
+			break
+		}
+
+		return e.complexity.ChannelDevinSettings.FallbackCooldownMinutes(childComplexity), true
+	case "ChannelDevinSettings.fallbackMode":
+		if e.complexity.ChannelDevinSettings.FallbackMode == nil {
+			break
+		}
+
+		return e.complexity.ChannelDevinSettings.FallbackMode(childComplexity), true
+	case "ChannelDevinSettings.pauseReason":
+		if e.complexity.ChannelDevinSettings.PauseReason == nil {
+			break
+		}
+
+		return e.complexity.ChannelDevinSettings.PauseReason(childComplexity), true
+	case "ChannelDevinSettings.pausedUntil":
+		if e.complexity.ChannelDevinSettings.PausedUntil == nil {
+			break
+		}
+
+		return e.complexity.ChannelDevinSettings.PausedUntil(childComplexity), true
+
 	case "ChannelEdge.cursor":
 		if e.complexity.ChannelEdge.Cursor == nil {
 			break
@@ -5189,6 +5229,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.complexity.ChannelSettings.BodyOverrideOperations(childComplexity), true
+	case "ChannelSettings.devin":
+		if e.complexity.ChannelSettings.Devin == nil {
+			break
+		}
+
+		return e.complexity.ChannelSettings.Devin(childComplexity), true
 	case "ChannelSettings.extraModelPrefix":
 		if e.complexity.ChannelSettings.ExtraModelPrefix == nil {
 			break
@@ -13845,6 +13891,7 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
 		ec.unmarshalInputCatalogImportSelection,
 		ec.unmarshalInputCatalogRouteChoice,
 		ec.unmarshalInputChannelCredentialsInput,
+		ec.unmarshalInputChannelDevinSettingsInput,
 		ec.unmarshalInputChannelEndpointInput,
 		ec.unmarshalInputChannelModelAssociationInput,
 		ec.unmarshalInputChannelModelPreviewInput,
@@ -24799,6 +24846,8 @@ func (ec *executionContext) fieldContext_Channel_settings(_ context.Context, fie
 			switch field.Name {
 			case "realtime":
 				return ec.fieldContext_ChannelSettings_realtime(ctx, field)
+			case "devin":
+				return ec.fieldContext_ChannelSettings_devin(ctx, field)
 			case "extraModelPrefix":
 				return ec.fieldContext_ChannelSettings_extraModelPrefix(ctx, field)
 			case "modelMappings":
@@ -25886,6 +25935,151 @@ func (ec *executionContext) fieldContext_ChannelCredentials_oauth(_ context.Cont
 				return ec.fieldContext_OAuthCredentials_scopes(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type OAuthCredentials", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelDevinSettings_fallbackMode(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelDevinSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelDevinSettings_fallbackMode,
+		func(ctx context.Context) (any, error) {
+			return obj.FallbackMode, nil
+		},
+		nil,
+		ec.marshalOString2string,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelDevinSettings_fallbackMode(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelDevinSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelDevinSettings_fallbackCooldownMinutes(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelDevinSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelDevinSettings_fallbackCooldownMinutes,
+		func(ctx context.Context) (any, error) {
+			return obj.FallbackCooldownMinutes, nil
+		},
+		nil,
+		ec.marshalOInt2ᚖint,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelDevinSettings_fallbackCooldownMinutes(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelDevinSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelDevinSettings_clientVersion(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelDevinSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelDevinSettings_clientVersion,
+		func(ctx context.Context) (any, error) {
+			return obj.ClientVersion, nil
+		},
+		nil,
+		ec.marshalOString2string,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelDevinSettings_clientVersion(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelDevinSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelDevinSettings_pausedUntil(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelDevinSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelDevinSettings_pausedUntil,
+		func(ctx context.Context) (any, error) {
+			return obj.PausedUntil, nil
+		},
+		nil,
+		ec.marshalOTime2ᚖtimeᚐTime,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelDevinSettings_pausedUntil(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelDevinSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelDevinSettings_pauseReason(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelDevinSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelDevinSettings_pauseReason,
+		func(ctx context.Context) (any, error) {
+			return obj.PauseReason, nil
+		},
+		nil,
+		ec.marshalOString2string,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelDevinSettings_pauseReason(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelDevinSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
 		},
 	}
 	return fc, nil
@@ -29741,6 +29935,47 @@ func (ec *executionContext) fieldContext_ChannelSettings_realtime(_ context.Cont
 				return ec.fieldContext_ChannelRealtimeConfig_clientEventsPerSecond(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type ChannelRealtimeConfig", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelSettings_devin(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelSettings_devin,
+		func(ctx context.Context) (any, error) {
+			return obj.Devin, nil
+		},
+		nil,
+		ec.marshalOChannelDevinSettings2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelDevinSettings,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelSettings_devin(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "fallbackMode":
+				return ec.fieldContext_ChannelDevinSettings_fallbackMode(ctx, field)
+			case "fallbackCooldownMinutes":
+				return ec.fieldContext_ChannelDevinSettings_fallbackCooldownMinutes(ctx, field)
+			case "clientVersion":
+				return ec.fieldContext_ChannelDevinSettings_clientVersion(ctx, field)
+			case "pausedUntil":
+				return ec.fieldContext_ChannelDevinSettings_pausedUntil(ctx, field)
+			case "pauseReason":
+				return ec.fieldContext_ChannelDevinSettings_pauseReason(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type ChannelDevinSettings", field.Name)
 		},
 	}
 	return fc, nil
@@ -77726,6 +77961,61 @@ func (ec *executionContext) unmarshalInputChannelCredentialsInput(ctx context.Co
 	return it, nil
 }
 
+func (ec *executionContext) unmarshalInputChannelDevinSettingsInput(ctx context.Context, obj any) (objects.ChannelDevinSettings, error) {
+	var it objects.ChannelDevinSettings
+	asMap := map[string]any{}
+	for k, v := range obj.(map[string]any) {
+		asMap[k] = v
+	}
+
+	fieldsInOrder := [...]string{"fallbackMode", "fallbackCooldownMinutes", "clientVersion", "pausedUntil", "pauseReason"}
+	for _, k := range fieldsInOrder {
+		v, ok := asMap[k]
+		if !ok {
+			continue
+		}
+		switch k {
+		case "fallbackMode":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("fallbackMode"))
+			data, err := ec.unmarshalOString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.FallbackMode = data
+		case "fallbackCooldownMinutes":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("fallbackCooldownMinutes"))
+			data, err := ec.unmarshalOInt2ᚖint(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.FallbackCooldownMinutes = data
+		case "clientVersion":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("clientVersion"))
+			data, err := ec.unmarshalOString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.ClientVersion = data
+		case "pausedUntil":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("pausedUntil"))
+			data, err := ec.unmarshalOTime2ᚖtimeᚐTime(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.PausedUntil = data
+		case "pauseReason":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("pauseReason"))
+			data, err := ec.unmarshalOString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.PauseReason = data
+		}
+	}
+
+	return it, nil
+}
+
 func (ec *executionContext) unmarshalInputChannelEndpointInput(ctx context.Context, obj any) (objects.ChannelEndpoint, error) {
 	var it objects.ChannelEndpoint
 	asMap := map[string]any{}
@@ -80656,7 +80946,7 @@ func (ec *executionContext) unmarshalInputChannelSettingsInput(ctx context.Conte
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"realtime", "extraModelPrefix", "modelMappings", "autoTrimedModelPrefixes", "hideOriginalModels", "hideMappedModels", "lowercaseModelId", "proxy", "transformOptions", "headerOverrideOperations", "bodyOverrideOperations", "passThroughUserAgent", "passThroughBody", "syncModelPrices", "preferResponsesWebSocket", "rateLimit", "retryableStatusCodes", "retryableErrorPatterns", "maxSingleChannelRetries", "responseTimeout", "modelProtocols", "apiKeyStrategy", "apiKeyRoundRobinSwitchAfter", "providerQuota", "quotaRoutingMode"}
+	fieldsInOrder := [...]string{"realtime", "devin", "extraModelPrefix", "modelMappings", "autoTrimedModelPrefixes", "hideOriginalModels", "hideMappedModels", "lowercaseModelId", "proxy", "transformOptions", "headerOverrideOperations", "bodyOverrideOperations", "passThroughUserAgent", "passThroughBody", "syncModelPrices", "preferResponsesWebSocket", "rateLimit", "retryableStatusCodes", "retryableErrorPatterns", "maxSingleChannelRetries", "responseTimeout", "modelProtocols", "apiKeyStrategy", "apiKeyRoundRobinSwitchAfter", "providerQuota", "quotaRoutingMode"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
@@ -80670,6 +80960,13 @@ func (ec *executionContext) unmarshalInputChannelSettingsInput(ctx context.Conte
 				return it, err
 			}
 			it.Realtime = data
+		case "devin":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("devin"))
+			data, err := ec.unmarshalOChannelDevinSettingsInput2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelDevinSettings(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Devin = data
 		case "extraModelPrefix":
 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("extraModelPrefix"))
 			data, err := ec.unmarshalOString2string(ctx, v)
@@ -97188,7 +97485,7 @@ func (ec *executionContext) unmarshalInputUpdateChannelSettingsInput(ctx context
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"realtime", "extraModelPrefix", "modelMappings", "autoTrimedModelPrefixes", "hideOriginalModels", "hideMappedModels", "lowercaseModelId", "proxy", "transformOptions", "headerOverrideOperations", "bodyOverrideOperations", "passThroughUserAgent", "passThroughBody", "syncModelPrices", "preferResponsesWebSocket", "rateLimit", "retryableStatusCodes", "retryableErrorPatterns", "modelProtocols", "apiKeyStrategy", "apiKeyRoundRobinSwitchAfter", "providerQuota", "quotaRoutingMode"}
+	fieldsInOrder := [...]string{"realtime", "devin", "extraModelPrefix", "modelMappings", "autoTrimedModelPrefixes", "hideOriginalModels", "hideMappedModels", "lowercaseModelId", "proxy", "transformOptions", "headerOverrideOperations", "bodyOverrideOperations", "passThroughUserAgent", "passThroughBody", "syncModelPrices", "preferResponsesWebSocket", "rateLimit", "retryableStatusCodes", "retryableErrorPatterns", "modelProtocols", "apiKeyStrategy", "apiKeyRoundRobinSwitchAfter", "providerQuota", "quotaRoutingMode"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
@@ -97202,6 +97499,13 @@ func (ec *executionContext) unmarshalInputUpdateChannelSettingsInput(ctx context
 				return it, err
 			}
 			it.Realtime = data
+		case "devin":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("devin"))
+			data, err := ec.unmarshalOChannelDevinSettingsInput2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelDevinSettings(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Devin = data
 		case "extraModelPrefix":
 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("extraModelPrefix"))
 			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
@@ -106269,6 +106573,50 @@ func (ec *executionContext) _ChannelCredentials(ctx context.Context, sel ast.Sel
 	return out
 }
 
+var channelDevinSettingsImplementors = []string{"ChannelDevinSettings"}
+
+func (ec *executionContext) _ChannelDevinSettings(ctx context.Context, sel ast.SelectionSet, obj *objects.ChannelDevinSettings) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, channelDevinSettingsImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("ChannelDevinSettings")
+		case "fallbackMode":
+			out.Values[i] = ec._ChannelDevinSettings_fallbackMode(ctx, field, obj)
+		case "fallbackCooldownMinutes":
+			out.Values[i] = ec._ChannelDevinSettings_fallbackCooldownMinutes(ctx, field, obj)
+		case "clientVersion":
+			out.Values[i] = ec._ChannelDevinSettings_clientVersion(ctx, field, obj)
+		case "pausedUntil":
+			out.Values[i] = ec._ChannelDevinSettings_pausedUntil(ctx, field, obj)
+		case "pauseReason":
+			out.Values[i] = ec._ChannelDevinSettings_pauseReason(ctx, field, obj)
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
 var channelEdgeImplementors = []string{"ChannelEdge"}
 
 func (ec *executionContext) _ChannelEdge(ctx context.Context, sel ast.SelectionSet, obj *ent.ChannelEdge) graphql.Marshaler {
@@ -108134,6 +108482,8 @@ func (ec *executionContext) _ChannelSettings(ctx context.Context, sel ast.Select
 			out.Values[i] = graphql.MarshalString("ChannelSettings")
 		case "realtime":
 			out.Values[i] = ec._ChannelSettings_realtime(ctx, field, obj)
+		case "devin":
+			out.Values[i] = ec._ChannelSettings_devin(ctx, field, obj)
 		case "extraModelPrefix":
 			out.Values[i] = ec._ChannelSettings_extraModelPrefix(ctx, field, obj)
 		case "modelMappings":
@@ -135103,6 +135453,21 @@ func (ec *executionContext) unmarshalOChannelCredentialsInput2ᚖgithubᚗcomᚋ
 		return nil, nil
 	}
 	res, err := ec.unmarshalInputChannelCredentialsInput(ctx, v)
+	return &res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalOChannelDevinSettings2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelDevinSettings(ctx context.Context, sel ast.SelectionSet, v *objects.ChannelDevinSettings) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return ec._ChannelDevinSettings(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalOChannelDevinSettingsInput2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelDevinSettings(ctx context.Context, v any) (*objects.ChannelDevinSettings, error) {
+	if v == nil {
+		return nil, nil
+	}
+	res, err := ec.unmarshalInputChannelDevinSettingsInput(ctx, v)
 	return &res, graphql.ErrorOnPath(ctx, err)
 }
 

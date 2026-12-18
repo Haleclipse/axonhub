@@ -23,7 +23,7 @@ func TestProviderQuotaService_RegistryCoverageMatrix(t *testing.T) {
 	expectedCheckers := []string{
 		"apertis", "antigravity", "charm_hyper", "claudecode", "cline", "codex",
 		"commandcode", "deepseek", "github_copilot", "kimi_code", "minimax", "nanogpt",
-		"mistral", "neuralwatt", "opencode_go", "synthetic", "xai_subscription",
+		"mistral", "devin", "neuralwatt", "opencode_go", "synthetic", "xai_subscription",
 		"ollama", "zenmux", "zhipu", "zai",
 	}
 	require.ElementsMatch(t, expectedCheckers, mapKeys(svc.checkers))
@@ -74,6 +74,7 @@ func TestProviderQuotaService_RegistryCoverageMatrix(t *testing.T) {
 		{"ollama", channel.TypeOllamaAnthropic, ""},
 		{"mistral", channel.TypeMistralStudio, ""},
 		{"mistral", channel.TypeMistralVibe, ""},
+		{"devin", channel.TypeDevin, ""},
 	}
 
 	for _, relation := range expectedRelations {
@@ -92,6 +93,9 @@ func TestProviderQuotaService_RegistryCoverageMatrix(t *testing.T) {
 					Ollama: &objects.OllamaQuotaSettings{AuthCookie: "fixture-cookie"},
 				},
 			}
+		}
+		if relation.checker == "devin" {
+			quotaChannel.Credentials = objects.ChannelCredentials{APIKey: "fixture-token"}
 		}
 		providerType := svc.getProviderType(quotaChannel)
 		require.Equal(t, relation.checker, providerType, key)

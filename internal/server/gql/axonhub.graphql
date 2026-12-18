@@ -224,6 +224,7 @@ input ChannelRealtimeConfigInput {
 
 type ChannelSettings {
   realtime: ChannelRealtimeConfig
+  devin: ChannelDevinSettings
   extraModelPrefix: String
   modelMappings: [ModelMapping!]
   autoTrimedModelPrefixes: [String!]
@@ -349,8 +350,25 @@ input ModelMappingInput {
   to: String!
 }
 
+type ChannelDevinSettings {
+  fallbackMode: String
+  fallbackCooldownMinutes: Int
+  clientVersion: String
+  pausedUntil: Time
+  pauseReason: String
+}
+
+input ChannelDevinSettingsInput {
+  fallbackMode: String
+  fallbackCooldownMinutes: Int
+  clientVersion: String
+  pausedUntil: Time
+  pauseReason: String
+}
+
 input ChannelSettingsInput {
   realtime: ChannelRealtimeConfigInput
+  devin: ChannelDevinSettingsInput
   extraModelPrefix: String
   modelMappings: [ModelMappingInput!]
   autoTrimedModelPrefixes: [String!]
@@ -383,6 +401,7 @@ input ChannelSettingsInput {
 # instead of updateChannel's settings input when only some settings change.
 input UpdateChannelSettingsInput {
   realtime: ChannelRealtimeConfigInput
+  devin: ChannelDevinSettingsInput
   extraModelPrefix: String
   modelMappings: [ModelMappingInput!]
   autoTrimedModelPrefixes: [String!]

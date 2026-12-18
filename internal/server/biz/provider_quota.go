@@ -86,6 +86,7 @@ var providerQuotaChannelTypes = []channel.Type{
 	channel.TypeOllamaAnthropic,
 	channel.TypeMistralStudio,
 	channel.TypeMistralVibe,
+	channel.TypeDevin,
 }
 
 // quotaErrorBackoff returns the next-check delay after `failures` consecutive
@@ -437,6 +438,7 @@ func (svc *ProviderQuotaService) registerProviderQuotaSupport() {
 	svc.registerCommandCodeSupport()
 	svc.registerOllamaSupport()
 	svc.registerMistralSupport()
+	svc.registerDevinSupport()
 }
 
 func (svc *ProviderQuotaService) RegisterScheduledTasks(ctx context.Context, s *scheduler.Scheduler) error {
@@ -463,6 +465,10 @@ func (svc *ProviderQuotaService) registerOllamaSupport() {
 
 func (svc *ProviderQuotaService) registerMistralSupport() {
 	svc.checkers["mistral"] = provider_quota.NewMistralQuotaChecker(svc.httpClient)
+}
+
+func (svc *ProviderQuotaService) registerDevinSupport() {
+	svc.checkers["devin"] = provider_quota.NewDevinQuotaChecker(svc.httpClient)
 }
 
 func (svc *ProviderQuotaService) registerCodexSupport() {
@@ -1599,6 +1605,8 @@ func (svc *ProviderQuotaService) getProviderType(ch *ent.Channel) string {
 		return "ollama"
 	case channel.TypeMistralStudio, channel.TypeMistralVibe:
 		return "mistral"
+	case channel.TypeDevin:
+		return "devin"
 	default:
 		return ""
 	}
@@ -1645,6 +1653,10 @@ func hasCredentialsForProvider(ch *ent.Channel) bool {
 		// Ollama Cloud quota collection authenticates with the account API key
 		// (/api/balance), or with the session cookie as a fallback.
 		return provider_quota.HasOllamaQuotaCredentials(ch)
+	}
+
+	if ch.Type == channel.TypeDevin {
+		return provider_quota.HasDevinQuotaCredentials(ch)
 	}
 
 	return ch.Credentials.OAuth != nil || isOAuthJSON(ch.Credentials.APIKey) ||

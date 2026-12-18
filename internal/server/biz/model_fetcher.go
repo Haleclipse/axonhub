@@ -581,6 +581,17 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 			}, nil
 		}
 	}
+	if channelType == channel.TypeDevin {
+		if err := validateDevinBaseURL(input.BaseURL); err != nil {
+			return &FetchModelsResult{
+				Models: []ModelIdentify{},
+				Error:  lo.ToPtr(err.Error()),
+			}, nil
+		}
+		return &FetchModelsResult{
+			Models: devinBuiltInModels(),
+		}, nil
+	}
 
 	modelsURL, authHeaders := f.prepareModelsEndpointWithVertexBinding(channelType, input.BaseURL, input.ProjectID, input.Region)
 

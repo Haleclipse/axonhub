@@ -174,6 +174,8 @@ type ChannelSettings struct {
 	// Realtime owns the provider's persistent realtime protocol independently
 	// from the generic, user-editable endpoint list.
 	Realtime *ChannelRealtimeConfig `json:"realtime,omitempty"`
+	// Devin owns Devin-specific fallback protection and CLI metadata settings.
+	Devin *ChannelDevinSettings `json:"devin,omitempty"`
 	// ExtraModelPrefix sets the channel accept the model with the extra prefix.
 	// e.g. a channel
 	// supported_modles is ["deepseek-chat", "deepseek-reasoner"]

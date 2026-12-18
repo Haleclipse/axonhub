@@ -753,6 +753,8 @@ func extractOutboundReasoningEffort(channelRequest httpclient.Request, format ll
 		path = "output_config.effort"
 	case llm.APIFormatCommandCodeGenerate:
 		path = "params.reasoning_effort"
+	case llm.APIFormatDevinChat:
+		path = "reasoning_effort"
 	default:
 		return nil
 	}
