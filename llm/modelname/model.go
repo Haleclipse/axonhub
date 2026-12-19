@@ -12,6 +12,7 @@ import (
 
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/httpclient"
+	"github.com/looplj/axonhub/llm/transformer/devin"
 )
 
 const maxModelBytes = 512
@@ -32,6 +33,26 @@ func jsonModel(body []byte, paths ...string) string {
 		}
 	}
 	return ""
+}
+
+func devinFrameModelUID(body []byte) string {
+	if !gjson.ValidBytes(body) {
+		return ""
+	}
+	usage := gjson.GetBytes(body, "usage")
+	if !usage.IsArray() {
+		return ""
+	}
+	var uid string
+	usage.ForEach(func(_, rec gjson.Result) bool {
+		v := rec.Get("model_uid")
+		if v.Type == gjson.String && validModel(v.String()) {
+			uid = v.String()
+			return false
+		}
+		return true
+	})
+	return uid
 }
 
 // FromResponse reads the model a non-streaming provider response reports.
@@ -101,12 +122,20 @@ func reportedModel(body []byte, format llm.APIFormat, eventType string, stream b
 		}
 	case llm.APIFormatDevinChat:
 		// The Connect decoder emits JSON frame events whose usage records carry
-		// the upstream model_uid; aggregated non-stream bodies carry model.
+		// the upstream wire model_uid (e.g. "gpt-6-3-astra-xhigh"); aggregated
+		// non-stream bodies carry the same upstream UID under devin.model_uid.
+		// Known Devin catalog UIDs normalize back to their canonical model ID so
+		// effort suffixes do not trigger false mismatch alerts.
 		if !stream {
-			return jsonModel(body, "model")
+			if uid := jsonModel(body, "devin.model_uid"); uid != "" {
+				return devin.CanonicalModelFromUID(uid)
+			}
+			return ""
 		}
 		if eventType == "frame" {
-			return jsonModel(body, "usage.0.model_uid")
+			if uid := devinFrameModelUID(body); uid != "" {
+				return devin.CanonicalModelFromUID(uid)
+			}
 		}
 	case llm.APIFormatOpenAIChatCompletion, llm.APIFormatOpenAICompletion, llm.APIFormatOllamaChat:
 		// Cline wraps an OpenAI-compatible response in a success/data envelope.

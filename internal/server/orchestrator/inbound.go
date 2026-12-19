@@ -168,6 +168,9 @@ func classifyAcceptedTerminalEvent(event *httpclient.StreamEvent) streamTerminal
 	if eventType == "error" || jsonEventType == "error" {
 		return streamTerminalFailed
 	}
+	if eventType == "end_stream" && gjson.GetBytes(event.Data, "code").String() != "" {
+		return streamTerminalFailed
+	}
 
 	if eventType == "response.cancelled" || jsonEventType == "response.cancelled" ||
 		responseStatus == responseStatusCanceledBritish || responseStatus == "canceled" {
@@ -189,6 +192,7 @@ func streamTerminalErrorMessage(event *httpclient.StreamEvent, state streamTermi
 		"response.error.message",
 		"error.message",
 		"response.incomplete_details.reason",
+		"message",
 	} {
 		if message := gjson.GetBytes(event.Data, path).String(); message != "" {
 			return message

@@ -169,6 +169,8 @@ func TestConnectDecoder_FramesAndErrors(t *testing.T) {
 	require.True(t, dec.Next())
 	ev1 := dec.Current()
 	require.Equal(t, eventTypeFrame, ev1.Type)
+	// Valid UTF-8 text must serialize as a readable JSON string (not base64) for execution chunk logs.
+	require.Contains(t, string(ev1.Data), `"text":"hello"`)
 	var decoded ChatFrame
 	require.NoError(t, json.Unmarshal(ev1.Data, &decoded))
 	require.Equal(t, "hello", string(decoded.Text))
@@ -196,4 +198,54 @@ func TestConnectDecoder_FramesAndErrors(t *testing.T) {
 	require.True(t, dec3.Next())
 	require.Equal(t, eventTypeError, dec3.Current().Type)
 	require.Contains(t, string(dec3.Current().Data), "compressed")
+}
+
+func TestWireBytes_UTF8AndSplitBytesRoundTrip(t *testing.T) {
+	// Empty frame omits empty wireBytes fields.
+	emptyJSON, err := json.Marshal(ChatFrame{})
+	require.NoError(t, err)
+	require.Equal(t, `{}`, string(emptyJSON))
+
+	// Valid UTF-8 serializes as plain readable JSON strings.
+	utf8Frame := ChatFrame{
+		Text:      []byte("你好, Devin!"),
+		Thinking:  []byte("step 1"),
+		Signature: []byte("sig-utf8"),
+	}
+	rawUTF8, err := json.Marshal(utf8Frame)
+	require.NoError(t, err)
+	require.Contains(t, string(rawUTF8), `"text":"你好, Devin!"`)
+	require.Contains(t, string(rawUTF8), `"thinking":"step 1"`)
+	require.Contains(t, string(rawUTF8), `"signature":"sig-utf8"`)
+
+	var roundUTF8 ChatFrame
+	require.NoError(t, json.Unmarshal(rawUTF8, &roundUTF8))
+	require.Equal(t, []byte("你好, Devin!"), []byte(roundUTF8.Text))
+	require.Equal(t, []byte("step 1"), []byte(roundUTF8.Thinking))
+	require.Equal(t, []byte("sig-utf8"), []byte(roundUTF8.Signature))
+
+	// Split UTF-8 bytes and raw binary payloads serialize as {"base64":"..."} and round-trip losslessly.
+	splitRune := []byte("你")[:2]
+	binSig := []byte{0xff, 0x00, 0xfe}
+	binFrame := ChatFrame{Text: splitRune, Signature: binSig}
+	rawBin, err := json.Marshal(binFrame)
+	require.NoError(t, err)
+	require.Contains(t, string(rawBin), `"base64"`)
+
+	var roundBin ChatFrame
+	require.NoError(t, json.Unmarshal(rawBin, &roundBin))
+	require.Equal(t, splitRune, []byte(roundBin.Text))
+	require.Equal(t, binSig, []byte(roundBin.Signature))
+}
+
+func TestCanonicalModelFromUID(t *testing.T) {
+	require.Equal(t, "gpt-6.3-astra", CanonicalModelFromUID("gpt-6-3-astra-xhigh"))
+	require.Equal(t, "gpt-6.3-astra", CanonicalModelFromUID("gpt-6-3-astra-medium"))
+	require.Equal(t, "gpt-6-sol", CanonicalModelFromUID("gpt-6-sol-none"))
+	require.Equal(t, "swe-2.1", CanonicalModelFromUID("swe-2-1-high"))
+	require.Equal(t, "gpt-5.6-terra", CanonicalModelFromUID("gpt-5-6-terra-max"))
+	// Non-standard variants and unknown models stay raw for mismatch detection.
+	require.Equal(t, "gpt-6-3-astra-priority", CanonicalModelFromUID("gpt-6-3-astra-priority"))
+	require.Equal(t, "unknown-model-high", CanonicalModelFromUID("unknown-model-high"))
+	require.Equal(t, "", CanonicalModelFromUID("   "))
 }

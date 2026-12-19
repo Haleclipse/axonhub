@@ -94,3 +94,34 @@ func EffortSuffix(model, effort string) string {
 func ModelUID(model, effort string) string {
 	return strings.ReplaceAll(model, ".", "-") + "-" + EffortSuffix(model, effort)
 }
+
+func isKnownEffortSuffix(suffix string) bool {
+	switch suffix {
+	case "none", "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
+// CanonicalModelFromUID maps a known Devin wire model_uid (such as
+// "gpt-6-3-astra-xhigh" or "swe-2-1-high") back to its canonical catalog model ID
+// (e.g. "gpt-6.3-astra" or "swe-2.1"). Unknown UIDs and non-standard variants
+// (such as "-priority" or "-lightning") are returned unchanged so upstream model
+// auditing still detects unexpected model substitutions.
+func CanonicalModelFromUID(uid string) string {
+	trimmed := strings.TrimSpace(uid)
+	if trimmed == "" {
+		return ""
+	}
+	for _, model := range Models {
+		wirePrefix := strings.ReplaceAll(model, ".", "-")
+		if trimmed == wirePrefix {
+			return model
+		}
+		if suffix, ok := strings.CutPrefix(trimmed, wirePrefix+"-"); ok && isKnownEffortSuffix(suffix) {
+			return model
+		}
+	}
+	return trimmed
+}

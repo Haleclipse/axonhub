@@ -560,7 +560,6 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 			Origin:        reasoningOrigin(p.opts.accountKey, p.opts.model),
 		})
 		parts := SplitReasoning(enc, p.id[6:14], reasoningPartBytes)
-		finalMsg.ReasoningSignature = &parts[0]
 		items := make([]llm.ReasoningItem, len(parts))
 		for i, part := range parts {
 			itemID := "rs_" + p.id[6:14]
@@ -577,7 +576,26 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 				Signature: part,
 			}
 		}
-		finalMsg.ReasoningItems = items
+		if len(parts) == 1 {
+			finalMsg.ReasoningSignature = &parts[0]
+			finalMsg.ReasoningItems = items
+		} else {
+			// Emit each split reasoning part as its own keyed delta so OpenAI Responses
+			// streaming preserves every encrypted_content part in order.
+			for i := 0; i < len(parts)-1; i++ {
+				part := parts[i]
+				out = append(out, p.chunk(&llm.Message{
+					ID:                 items[i].ID,
+					ReasoningSignature: &part,
+					ReasoningItems:     []llm.ReasoningItem{items[i]},
+				}))
+			}
+			lastIdx := len(parts) - 1
+			lastPart := parts[lastIdx]
+			finalMsg.ID = items[lastIdx].ID
+			finalMsg.ReasoningSignature = &lastPart
+			finalMsg.ReasoningItems = []llm.ReasoningItem{items[lastIdx]}
+		}
 	}
 
 	finishReason := "stop"

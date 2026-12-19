@@ -20,6 +20,10 @@ test('uses the Seedance task endpoint for generated cURL', () => {
   assert.equal(getApiPath('seedance/video'), '/api/v3/contents/generations/tasks');
 });
 
+test('uses the Devin Connect-RPC endpoint for generated cURL', () => {
+  assert.equal(getApiPath('devin/chat'), '/exa.api_server_pb.ApiServerService/GetChatMessage');
+});
+
 test('shell-escapes model-derived URLs in generated cURL', () => {
   assert.equal(
     escapeShellValue("https://example.com/models/a'b:generateContent"),

@@ -1052,7 +1052,7 @@ export function RequestDetailContent({ requestId, projectId, previewRequest, isP
                             </div>
                           )}
 
-                          {execution.responseBody && (
+                          {(execution.responseBody || (execution.responseChunks && execution.responseChunks.length > 0)) && (
                             <div className='space-y-3'>
                               <div className='flex items-center justify-between'>
                                 <span className='flex items-center gap-2 text-sm font-semibold'>
@@ -1060,23 +1060,33 @@ export function RequestDetailContent({ requestId, projectId, previewRequest, isP
                                   {t('requests.columns.responseBody')}
                                 </span>
                                 <div className='flex gap-2'>
-                                  <Button variant='outline' size='sm' onClick={() => copyToClipboard(formatJson(execution.responseBody))} className='hover:bg-primary hover:text-primary-foreground'>
-                                    <Copy className='mr-2 h-4 w-4' />
-                                    {t('requests.dialogs.jsonViewer.copy')}
-                                  </Button>
-                                  <Button variant='outline' size='sm' onClick={() => downloadFile(formatJson(execution.responseBody), `execution-${execution.id}-response-body.json`)} className='hover:bg-primary hover:text-primary-foreground'>
-                                    <Download className='mr-2 h-4 w-4' />
-                                    {t('requests.dialogs.jsonViewer.download')}
-                                  </Button>
+                                  {execution.responseBody && (
+                                    <>
+                                      <Button variant='outline' size='sm' onClick={() => copyToClipboard(formatJson(execution.responseBody))} className='hover:bg-primary hover:text-primary-foreground'>
+                                        <Copy className='mr-2 h-4 w-4' />
+                                        {t('requests.dialogs.jsonViewer.copy')}
+                                      </Button>
+                                      <Button variant='outline' size='sm' onClick={() => downloadFile(formatJson(execution.responseBody), `execution-${execution.id}-response-body.json`)} className='hover:bg-primary hover:text-primary-foreground'>
+                                        <Download className='mr-2 h-4 w-4' />
+                                        {t('requests.dialogs.jsonViewer.download')}
+                                      </Button>
+                                    </>
+                                  )}
                                   <Button variant='outline' size='sm' onClick={() => showExecutionChunksModal(execution.responseChunks || [])} disabled={!execution.responseChunks || execution.responseChunks.length === 0} className='hover:bg-primary hover:text-primary-foreground'>
                                     <Layers className='mr-2 h-4 w-4' />
                                     {t('requests.columns.responseChunks')}
                                   </Button>
                                 </div>
                               </div>
-                              <div className='bg-background h-80 w-full overflow-auto rounded-lg border p-3'>
-                                <JsonViewer data={execution.responseBody} rootName='' defaultExpanded={false} hideArrayIndices={true} className='text-xs' />
-                              </div>
+                              {execution.responseBody ? (
+                                <div className='bg-background h-80 w-full overflow-auto rounded-lg border p-3'>
+                                  <JsonViewer data={execution.responseBody} rootName='' defaultExpanded={false} hideArrayIndices={true} className='text-xs' />
+                                </div>
+                              ) : (
+                                <div className='bg-background flex h-24 w-full items-center justify-center rounded-lg border p-3'>
+                                  <p className='text-muted-foreground text-xs'>{t('requests.detail.noResponse')}</p>
+                                </div>
+                              )}
                             </div>
                           )}
                         </CardContent>

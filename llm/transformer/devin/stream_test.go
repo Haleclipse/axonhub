@@ -519,4 +519,156 @@ func TestOutbound_StrictHeaderAllowlistAndWireIsolation(t *testing.T) {
 	require.Equal(t, "*/*", seenHeaders.Get("Accept"))
 	require.Equal(t, "Basic "+secretToken+"-"+secretToken, seenHeaders.Get("Authorization"))
 	require.Equal(t, req.Headers.Get("Sentry-Trace"), seenHeaders.Get("Sentry-Trace"))
+	require.Same(t, merged, resp.Request)
+}
+
+func TestAggregateStreamChunks_CompletionMetadataAndNoSideEffects(t *testing.T) {
+	replyCalls := 0
+	fallbackCalls := 0
+	tr, err := NewOutboundTransformerWithConfig(&Config{
+		APIKeyProvider: auth.NewStaticKeyProvider("devin-session-token$test"),
+		FallbackMode:   FallbackModeLenient,
+		OnReply: func(_ context.Context, _ ReplyEvent) {
+			replyCalls++
+		},
+		OnFallback: func(_ context.Context, _ FallbackEvent) {
+			fallbackCalls++
+		},
+	})
+	require.NoError(t, err)
+	devinTr := tr.(*OutboundTransformer)
+
+	req, err := devinTr.TransformRequest(context.Background(), &llm.Request{
+		Model:           "gpt-6.3-astra",
+		ReasoningEffort: "xhigh",
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("ping")}},
+		},
+		Tools: []llm.Tool{{
+			Type: llm.ToolTypeFunction,
+			Function: llm.Function{
+				Name:        "search",
+				Description: "Search files",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`),
+			},
+		}},
+	})
+	require.NoError(t, err)
+
+	// Logged JSONBody exposes readable role, effective reasoning_effort, parsed tool schema, and clean top_p.
+	var logged map[string]any
+	require.NoError(t, json.Unmarshal(req.JSONBody, &logged))
+	require.Equal(t, "connect+proto", logged["protocol"])
+	require.Equal(t, "xhigh", logged["reasoning_effort"])
+	require.Equal(t, 0.95, logged["generation_config"].(map[string]any)["top_p"])
+	prompts := logged["prompts"].([]any)
+	require.Equal(t, "user", prompts[0].(map[string]any)["role"])
+	tools := logged["tools"].([]any)
+	_, paramsIsObj := tools[0].(map[string]any)["parameters"].(map[string]any)
+	require.True(t, paramsIsObj, "tool parameters in JSONBody should be parsed JSON object")
+
+	chunks := []*httpclient.StreamEvent{
+		frameEvent(t, ChatFrame{
+			Usage: []UsageRecord{{
+				APIProvider: lo.ToPtr(ProviderChatGPTPlan),
+				ModelUID:    "gpt-6-3-astra-xhigh",
+			}},
+		}),
+		frameEvent(t, ChatFrame{
+			Thinking:  []byte("checking"),
+			Text:      []byte("PONG"),
+			Signature: []byte("sig-1"),
+		}),
+		frameEvent(t, ChatFrame{
+			StopReason: lo.ToPtr(uint64(0)),
+			Usage: []UsageRecord{{
+				InputTokens:     lo.ToPtr(uint64(100)),
+				CacheReadTokens: lo.ToPtr(uint64(40)),
+				OutputTokens:    lo.ToPtr(uint64(20)),
+			}},
+		}),
+		endEvent(nil),
+	}
+
+	body, meta, err := devinTr.AggregateStreamChunks(context.Background(), req, chunks)
+	require.NoError(t, err)
+	require.True(t, meta.Completed)
+	require.Equal(t, llm.AccountingEvidenceExplicitFinal, meta.AccountingEvidence)
+	require.True(t, meta.AccountingFinal(llm.SourceEndCleanEOF))
+	require.NotEmpty(t, meta.ID)
+	require.NotNil(t, meta.Usage)
+	require.Equal(t, int64(140), meta.Usage.PromptTokens)
+	require.Equal(t, int64(20), meta.Usage.CompletionTokens)
+	require.Equal(t, int64(40), meta.Usage.PromptTokensDetails.CachedTokens)
+	require.Zero(t, replyCalls, "AggregateStreamChunks must not fire OnReply")
+	require.Zero(t, fallbackCalls, "AggregateStreamChunks must not fire OnFallback")
+
+	// Aggregated JSON includes Devin metadata and still decodes cleanly via TransformResponse.
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(body, &parsed))
+	devinMeta, ok := parsed["devin"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "gpt-6-3-astra-xhigh", devinMeta["model_uid"])
+	require.Equal(t, "gpt-6.3-astra", devinMeta["canonical_model"])
+	require.Equal(t, float64(ProviderChatGPTPlan), devinMeta["api_provider"])
+	require.Equal(t, "chatgpt_plan", devinMeta["billing_route"])
+
+	decodedResp, err := devinTr.TransformResponse(context.Background(), &httpclient.Response{Body: body})
+	require.NoError(t, err)
+	require.Equal(t, "PONG", *decodedResp.Choices[0].Message.Content.Content)
+
+	// Partial stream without end_stream returns Completed=false without failing aggregation.
+	partialBody, partialMeta, err := devinTr.AggregateStreamChunks(context.Background(), req, chunks[:2])
+	require.NoError(t, err)
+	require.NotEmpty(t, partialBody)
+	require.False(t, partialMeta.Completed)
+	require.Equal(t, llm.AccountingEvidenceUnavailable, partialMeta.AccountingEvidence)
+}
+
+func TestStream_MultiPartReasoningStreamingAndAggregation(t *testing.T) {
+	largeSig := bytes.Repeat([]byte("a"), reasoningPartBytes+1024)
+	events := []*httpclient.StreamEvent{
+		frameEvent(t, ChatFrame{
+			Usage: []UsageRecord{{APIProvider: lo.ToPtr(ProviderChatGPTPlan)}},
+		}),
+		frameEvent(t, ChatFrame{
+			Text:      []byte("done"),
+			Signature: largeSig,
+		}),
+		endEvent(nil),
+	}
+
+	s := transformEventStream(streamOptions{
+		model:      "gpt-6.3-astra",
+		accountKey: "acct",
+		planBilled: true,
+		strict:     true,
+	}, streams.SliceStream(events))
+
+	var sigChunks []string
+	var itemIDs []string
+	for s.Next() {
+		chunk := s.Current()
+		if chunk == nil || chunk == llm.DoneResponse || len(chunk.Choices) == 0 || chunk.Choices[0].Delta == nil {
+			continue
+		}
+		d := chunk.Choices[0].Delta
+		if d.ReasoningSignature != nil && *d.ReasoningSignature != "" {
+			sigChunks = append(sigChunks, *d.ReasoningSignature)
+			itemIDs = append(itemIDs, d.ID)
+		}
+	}
+	require.NoError(t, s.Err())
+	require.GreaterOrEqual(t, len(sigChunks), 2, "large reasoning signature must stream each split part")
+	require.NotEqual(t, itemIDs[0], itemIDs[1], "each split reasoning part must have a distinct item ID")
+
+	resp, _, meta, err := aggregateEventsWithMeta(streamOptions{
+		model:      "gpt-6.3-astra",
+		accountKey: "acct",
+		planBilled: true,
+		strict:     true,
+	}, events, true)
+	require.NoError(t, err)
+	require.True(t, meta.Completed)
+	require.Len(t, resp.Choices[0].Message.ReasoningItems, len(sigChunks))
 }

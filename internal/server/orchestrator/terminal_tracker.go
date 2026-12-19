@@ -108,6 +108,11 @@ func isNonChoiceTerminalEvent(event *httpclient.StreamEvent) bool {
 	if event.Type == "interaction.completed" || interactionType == "interaction.completed" {
 		return true
 	}
+	// Devin Connect-RPC end_stream carries a non-empty "code" only on upstream errors;
+	// clean end_stream ({}) is validated via AggregateStreamChunks (matching Command Code).
+	if event.Type == "end_stream" && gjson.GetBytes(event.Data, "code").String() != "" {
+		return true
+	}
 	return isResponsesTerminalEvent(event.Type) ||
 		isResponsesTerminalEvent(eventType) ||
 		event.Type == "message_stop" ||

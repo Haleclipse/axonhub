@@ -1,13 +1,18 @@
-// 职责: 将 Devin Connect 事件流聚合成完整的非流式统一 llm.Response。
+// 职责: 将 Devin Connect 事件流聚合成完整的统一 llm.Response 与上游元数据，供非流式响应和执行记录落库复用。
 // 关联文件:
 //   llm/transformer/devin/stream.go
 //   llm/transformer/devin/outbound.go
+//   llm/modelname/model.go
 // 注意事项:
 //   复用 eventProcessor 保持与流式路径完全一致的付费方门禁、工具参数校验、JSON 检查与用量映射。
+//   ResponseMeta.Completed 与 AccountingEvidence 必须按 processor.finished 显式回填，
+//   否则流式持久化会把已正常完成的 Devin 流误判为 502 不完整流并跳过 UsageLog 记账。
 
 package devin
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/samber/lo"
@@ -16,7 +21,78 @@ import (
 	"github.com/looplj/axonhub/llm/httpclient"
 )
 
+// DevinResponseMeta captures upstream Devin protocol metadata exposed on aggregated
+// execution response bodies (and read by modelname.FromResponse for non-stream audit).
+type DevinResponseMeta struct {
+	ModelUID       string  `json:"model_uid,omitempty"`
+	CanonicalModel string  `json:"canonical_model,omitempty"`
+	APIProvider    *uint64 `json:"api_provider,omitempty"`
+	BillingRoute   string  `json:"billing_route,omitempty"`
+	PlanBilled     bool    `json:"plan_billed"`
+	PlanFallback   bool    `json:"plan_fallback,omitempty"`
+	StopReason     *uint64 `json:"stop_reason,omitempty"`
+}
+
+type aggregatedDevinResponse struct {
+	*llm.Response
+	Devin *DevinResponseMeta `json:"devin,omitempty"`
+}
+
+func billingRouteName(providerSeen bool, provider uint64) string {
+	if !providerSeen {
+		return ""
+	}
+	switch provider {
+	case ProviderChatGPTPlan:
+		return "chatgpt_plan"
+	case ProviderDevinCredits:
+		return "devin_credits"
+	default:
+		return fmt.Sprintf("provider_%d", provider)
+	}
+}
+
+func buildDevinResponseMeta(opts streamOptions, p *eventProcessor) *DevinResponseMeta {
+	if p == nil {
+		return nil
+	}
+	if p.usage.ModelUID == "" && !p.providerSeen && p.stopReason == nil {
+		return nil
+	}
+	meta := &DevinResponseMeta{
+		ModelUID:       p.usage.ModelUID,
+		CanonicalModel: CanonicalModelFromUID(p.usage.ModelUID),
+		PlanBilled:     opts.planBilled,
+	}
+	if p.providerSeen {
+		provider := p.provider
+		meta.APIProvider = &provider
+		meta.BillingRoute = billingRouteName(true, provider)
+		meta.PlanFallback = opts.planBilled && provider != ProviderChatGPTPlan
+	}
+	if p.stopReason != nil {
+		sr := *p.stopReason
+		meta.StopReason = &sr
+	}
+	return meta
+}
+
+func marshalAggregatedResponse(resp *llm.Response, devinMeta *DevinResponseMeta) ([]byte, error) {
+	if devinMeta == nil {
+		return json.Marshal(resp)
+	}
+	return json.Marshal(aggregatedDevinResponse{
+		Response: resp,
+		Devin:    devinMeta,
+	})
+}
+
 func aggregateEvents(opts streamOptions, events []*httpclient.StreamEvent) (*llm.Response, llm.ResponseMeta, error) {
+	resp, _, meta, err := aggregateEventsWithMeta(opts, events, true)
+	return resp, meta, err
+}
+
+func aggregateEventsWithMeta(opts streamOptions, events []*httpclient.StreamEvent, requireFinished bool) (*llm.Response, *DevinResponseMeta, llm.ResponseMeta, error) {
 	processor := newEventProcessor(opts)
 
 	var (
@@ -36,7 +112,7 @@ func aggregateEvents(opts streamOptions, events []*httpclient.StreamEvent) (*llm
 		}
 		chunks, err := processor.processEvent(ev)
 		if err != nil {
-			return nil, llm.ResponseMeta{}, err
+			return nil, nil, llm.ResponseMeta{}, err
 		}
 		for _, chunk := range chunks {
 			if chunk == nil {
@@ -52,7 +128,7 @@ func aggregateEvents(opts streamOptions, events []*httpclient.StreamEvent) (*llm
 				if choice.Delta != nil {
 					content.WriteString(lo.FromPtr(choice.Delta.Content.Content))
 					reasoning.WriteString(lo.FromPtr(choice.Delta.ReasoningContent))
-					if choice.Delta.ReasoningSignature != nil {
+					if choice.Delta.ReasoningSignature != nil && reasoningSignature == nil {
 						reasoningSignature = choice.Delta.ReasoningSignature
 					}
 					if len(choice.Delta.ReasoningItems) > 0 {
@@ -70,8 +146,8 @@ func aggregateEvents(opts streamOptions, events []*httpclient.StreamEvent) (*llm
 		}
 	}
 
-	if !processor.finished {
-		return nil, llm.ResponseMeta{}, llm.ErrStreamIncomplete
+	if requireFinished && !processor.finished {
+		return nil, nil, llm.ResponseMeta{}, llm.ErrStreamIncomplete
 	}
 
 	msg := &llm.Message{
@@ -99,7 +175,18 @@ func aggregateEvents(opts streamOptions, events []*httpclient.StreamEvent) (*llm
 			FinishReason: finishReason,
 		}},
 	}
-	return resp, llm.ResponseMeta{ID: resp.ID, Usage: usage}, nil
+
+	meta := llm.ResponseMeta{
+		ID:                 resp.ID,
+		Usage:              usage,
+		Completed:          processor.finished,
+		AccountingEvidence: llm.AccountingEvidenceUnavailable,
+	}
+	if processor.finished && usage != nil {
+		meta.AccountingEvidence = llm.AccountingEvidenceExplicitFinal
+	}
+
+	return resp, buildDevinResponseMeta(opts, processor), meta, nil
 }
 
 func mergeAggregatedToolCalls(dst []*llm.ToolCall, deltas []llm.ToolCall) []*llm.ToolCall {

@@ -70,6 +70,12 @@ func TestExtractOutboundReasoningEffort(t *testing.T) {
 			want:   lo.ToPtr("high"),
 		},
 		{
+			name:   "devin chat effort",
+			format: llm.APIFormatDevinChat,
+			body:   `{"model":"gpt-6.3-astra","model_uid":"gpt-6-3-astra-xhigh","reasoning_effort":"xhigh"}`,
+			want:   lo.ToPtr("xhigh"),
+		},
+		{
 			name:   "missing effort",
 			format: llm.APIFormatOpenAIChatCompletion,
 			body:   `{"model":"gpt-4"}`,

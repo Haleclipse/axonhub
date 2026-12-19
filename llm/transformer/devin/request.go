@@ -1303,7 +1303,7 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 	return &ChatRequest{
 		Model:           llmReq.Model,
 		ModelUID:        ModelUID(llmReq.Model, llmReq.ReasoningEffort),
-		ReasoningEffort: llmReq.ReasoningEffort,
+		ReasoningEffort: EffortSuffix(llmReq.Model, llmReq.ReasoningEffort),
 		SystemPrompt:    finalSystem,
 		ToolChoice:      toolChoice,
 		Prompts:         prompts,

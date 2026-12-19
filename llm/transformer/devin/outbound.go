@@ -184,9 +184,54 @@ func devinChatHeaders(token, sentryTrace string) http.Header {
 }
 
 type devinLoggedRequest struct {
+	Protocol         string                      `json:"protocol"`
+	Endpoint         string                      `json:"endpoint"`
+	Model            string                      `json:"model"`
+	ModelUID         string                      `json:"model_uid"`
+	ReasoningEffort  string                      `json:"reasoning_effort,omitempty"`
+	PlanBilled       bool                        `json:"plan_billed"`
+	FallbackMode     FallbackMode                `json:"fallback_mode"`
+	SystemInUser     bool                        `json:"system_in_user,omitempty"`
 	ClientMetadata   devinLoggedClientMetadata   `json:"client_metadata"`
 	GenerationConfig devinLoggedGenerationConfig `json:"generation_config"`
-	*ChatRequest
+	SystemPrompt     string                      `json:"system_prompt"`
+	ToolChoice       *ToolChoice                 `json:"tool_choice,omitempty"`
+	Prompts          []devinLoggedPrompt         `json:"prompts"`
+	Tools            []devinLoggedTool           `json:"tools,omitempty"`
+	MaxTokens        uint64                      `json:"max_tokens"`
+	CacheKey         string                      `json:"cache_key"`
+	SessionID        string                      `json:"session_id,omitempty"`
+	PolicyKey        string                      `json:"policy_key,omitempty"`
+	TurnIndex        uint64                      `json:"turn_index"`
+	JSONOutput       bool                        `json:"json_output,omitempty"`
+	JSONCheck        *JSONCheck                  `json:"json_check,omitempty"`
+	Compaction       bool                        `json:"compaction,omitempty"`
+	ToolRoutes       []ToolRouteKV               `json:"tool_routes,omitempty"`
+}
+
+type devinLoggedPrompt struct {
+	ID              string             `json:"id"`
+	Role            string             `json:"role"`
+	Source          uint64             `json:"source"`
+	CacheBreakpoint bool               `json:"cache_breakpoint,omitempty"`
+	Text            string             `json:"text,omitempty"`
+	ToolCalls       []WireToolCall     `json:"tool_calls,omitempty"`
+	ToolCallID      string             `json:"tool_call_id,omitempty"`
+	Images          []devinLoggedImage `json:"images,omitempty"`
+	Thinking        string             `json:"thinking,omitempty"`
+	Signature       wireBytes          `json:"signature,omitempty"`
+	SignatureType   string             `json:"signature_type,omitempty"`
+}
+
+type devinLoggedImage struct {
+	MIME      string `json:"mime"`
+	DataBytes int    `json:"data_bytes"`
+}
+
+type devinLoggedTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Parameters  any    `json:"parameters,omitempty"`
 }
 
 type devinLoggedClientMetadata struct {
@@ -203,6 +248,94 @@ type devinLoggedGenerationConfig struct {
 	Temperature float64 `json:"temperature"`
 	TopK        uint64  `json:"top_k"`
 	TopP        float64 `json:"top_p"`
+}
+
+func (t *OutboundTransformer) buildLoggedRequest(chatReq *ChatRequest) devinLoggedRequest {
+	lastIdx := len(chatReq.Prompts) - 1
+	prompts := make([]devinLoggedPrompt, len(chatReq.Prompts))
+	for i, wp := range chatReq.Prompts {
+		var imgs []devinLoggedImage
+		if len(wp.Turn.Images) > 0 {
+			imgs = make([]devinLoggedImage, len(wp.Turn.Images))
+			for j, im := range wp.Turn.Images {
+				imgs[j] = devinLoggedImage{
+					MIME:      im.MIME,
+					DataBytes: len(im.Data),
+				}
+			}
+		}
+		prompts[i] = devinLoggedPrompt{
+			ID:              wp.ID,
+			Role:            SourceRole(wp.Turn.Source),
+			Source:          wp.Turn.Source,
+			CacheBreakpoint: i == lastIdx || wp.Turn.CacheBreakpoint,
+			Text:            wp.Turn.Text,
+			ToolCalls:       wp.Turn.ToolCalls,
+			ToolCallID:      wp.Turn.ToolCallID,
+			Images:          imgs,
+			Thinking:        wp.Turn.Thinking,
+			Signature:       wireBytes(wp.Turn.Signature),
+			SignatureType:   wp.Turn.SignatureType,
+		}
+	}
+
+	var tools []devinLoggedTool
+	if len(chatReq.Tools) > 0 {
+		tools = make([]devinLoggedTool, len(chatReq.Tools))
+		for i, tool := range chatReq.Tools {
+			var params any
+			if tool.Parameters != "" {
+				if json.Valid([]byte(tool.Parameters)) {
+					params = json.RawMessage(tool.Parameters)
+				} else {
+					params = tool.Parameters
+				}
+			}
+			tools[i] = devinLoggedTool{
+				Name:        tool.Name,
+				Description: tool.Description,
+				Parameters:  params,
+			}
+		}
+	}
+
+	return devinLoggedRequest{
+		Protocol:        "connect+proto",
+		Endpoint:        ChatPath,
+		Model:           chatReq.Model,
+		ModelUID:        chatReq.ModelUID,
+		ReasoningEffort: chatReq.ReasoningEffort,
+		PlanBilled:      chatReq.PlanBilled,
+		FallbackMode:    t.fallbackMode,
+		SystemInUser:    t.state != nil && t.state.SystemInUser(chatReq.PolicyKey),
+		ClientMetadata: devinLoggedClientMetadata{
+			ClientName:     clientName,
+			ClientVersion:  t.clientVersion,
+			Lang:           clientLang,
+			OS:             clientOSLinux,
+			Channel:        clientChannel,
+			FingerprintLen: 732,
+		},
+		GenerationConfig: devinLoggedGenerationConfig{
+			MaxTokens:   chatReq.MaxTokens,
+			Temperature: 1.0,
+			TopK:        40,
+			TopP:        0.95,
+		},
+		SystemPrompt: chatReq.SystemPrompt,
+		ToolChoice:   chatReq.ToolChoice,
+		Prompts:      prompts,
+		Tools:        tools,
+		MaxTokens:    chatReq.MaxTokens,
+		CacheKey:     chatReq.CacheKey,
+		SessionID:    chatReq.SessionID,
+		PolicyKey:    chatReq.PolicyKey,
+		TurnIndex:    chatReq.TurnIndex,
+		JSONOutput:   chatReq.JSONOutput,
+		JSONCheck:    chatReq.JSONCheck,
+		Compaction:   chatReq.Compaction,
+		ToolRoutes:   chatReq.ToolRoutes,
+	}
 }
 
 func (t *OutboundTransformer) accountKey(token string) string {
@@ -233,23 +366,7 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal Devin chat request: %w", err)
 	}
-	jsonBody, err := json.Marshal(devinLoggedRequest{
-		ClientMetadata: devinLoggedClientMetadata{
-			ClientName:     clientName,
-			ClientVersion:  t.clientVersion,
-			Lang:           clientLang,
-			OS:             clientOSLinux,
-			Channel:        clientChannel,
-			FingerprintLen: 732,
-		},
-		GenerationConfig: devinLoggedGenerationConfig{
-			MaxTokens:   chatReq.MaxTokens,
-			Temperature: 1.0,
-			TopK:        40,
-			TopP:        float64(float32(0.95)),
-		},
-		ChatRequest: chatReq,
-	})
+	jsonBody, err := json.Marshal(t.buildLoggedRequest(chatReq))
 	if err != nil {
 		jsonBody = body
 	}
@@ -340,11 +457,18 @@ func (t *OutboundTransformer) AggregateStreamChunks(ctx context.Context, req *ht
 			opts = parsed
 		}
 	}
-	resp, meta, err := aggregateEvents(opts, chunks)
+	// Strip all side-effect hooks: AggregateStreamChunks runs during persistence
+	// after TransformStream has already executed runtime callbacks.
+	opts.onFallback = nil
+	opts.onTokenCheck = nil
+	opts.onAccountPause = nil
+	opts.onReply = nil
+
+	resp, devinMeta, meta, err := aggregateEventsWithMeta(opts, chunks, false)
 	if err != nil {
 		return nil, llm.ResponseMeta{}, err
 	}
-	body, err := json.Marshal(resp)
+	body, err := marshalAggregatedResponse(resp, devinMeta)
 	if err != nil {
 		return nil, llm.ResponseMeta{}, fmt.Errorf("failed to marshal aggregated Devin response: %w", err)
 	}
@@ -552,15 +676,15 @@ func (e *devinExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpc
 		return nil, err
 	}
 
-	runOnce := func(moveSystem bool) ([]*httpclient.StreamEvent, int, error) {
+	runOnce := func(moveSystem bool) ([]*httpclient.StreamEvent, http.Header, int, error) {
 		wireReq, protoLen := e.prepareWireRequest(ctx, req, chatReq, moveSystem)
 		stream, err := e.base.DoStream(ctx, wireReq)
 		if err != nil {
 			var httpErr *httpclient.Error
 			if errors.As(err, &httpErr) {
-				return nil, protoLen, e.handleHTTPError(ctx, httpErr, protoLen)
+				return nil, nil, protoLen, e.handleHTTPError(ctx, httpErr, protoLen)
 			}
-			return nil, protoLen, err
+			return nil, nil, protoLen, err
 		}
 		defer func() { _ = stream.Close() }()
 
@@ -569,33 +693,35 @@ func (e *devinExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpc
 			events = append(events, stream.Current())
 		}
 		if err := stream.Err(); err != nil {
-			return nil, protoLen, err
+			return nil, nil, protoLen, err
 		}
-		return events, protoLen, nil
+		return events, httpclient.GetResponseHeaders(stream), protoLen, nil
 	}
 
 	alreadyMoved := e.transformer.state.SystemInUser(chatReq.PolicyKey)
-	events, protoLen, err := runOnce(alreadyMoved)
+	events, upstreamHeaders, protoLen, err := runOnce(alreadyMoved)
 	if err != nil {
 		return nil, err
 	}
 
 	opts.requestBytes = protoLen
-	resp, _, aggErr := aggregateEvents(opts, events)
+	resp, devinMeta, _, aggErr := aggregateEventsWithMeta(opts, events, true)
 	if aggErr != nil {
 		// One-shot content policy retry with system_prompt moved into the first user turn.
 		var respErr *llm.ResponseError
 		if !alreadyMoved && errors.As(aggErr, &respErr) && respErr.Detail.Code == "permission_denied" &&
 			strings.Contains(strings.ToLower(respErr.Detail.Message), "content policy") {
-			events2, protoLen2, err2 := runOnce(true)
+			events2, headers2, protoLen2, err2 := runOnce(true)
 			if err2 != nil {
 				return nil, err2
 			}
 			opts.requestBytes = protoLen2
-			resp2, _, aggErr2 := aggregateEvents(opts, events2)
+			resp2, devinMeta2, _, aggErr2 := aggregateEventsWithMeta(opts, events2, true)
 			if aggErr2 == nil {
 				e.transformer.state.MarkSystemInUser(chatReq.PolicyKey)
 				resp = resp2
+				devinMeta = devinMeta2
+				upstreamHeaders = headers2
 				aggErr = nil
 			} else {
 				aggErr = aggErr2
@@ -615,14 +741,17 @@ func (e *devinExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpc
 		return nil, aggErr
 	}
 
-	body, err := json.Marshal(resp)
+	body, err := marshalAggregatedResponse(resp, devinMeta)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal Devin aggregated response: %w", err)
 	}
 	return &httpclient.Response{
 		StatusCode: http.StatusOK,
-		Headers:    http.Header{"Content-Type": []string{"application/json"}},
-		Body:       body,
+		Headers: httpclient.MergeForwardResponseHeaders(http.Header{
+			"Content-Type": []string{"application/json"},
+		}, upstreamHeaders),
+		Body:    body,
+		Request: req,
 	}, nil
 }
 

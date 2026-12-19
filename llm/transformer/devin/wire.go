@@ -12,13 +12,17 @@
 package devin
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -215,11 +219,75 @@ type ToolCallDelta struct {
 	InvalidJSON string `json:"invalid_json,omitempty"`
 }
 
+// SourceRole returns the human-readable role name for a Devin protobuf Turn.Source value.
+func SourceRole(source uint64) string {
+	switch source {
+	case 1:
+		return "user"
+	case 2:
+		return "assistant"
+	case 4:
+		return "tool"
+	default:
+		return fmt.Sprintf("source_%d", source)
+	}
+}
+
+// wireBytes marshals valid UTF-8 byte slices as readable JSON strings for execution logs
+// and response chunks, while falling back to {"base64":"..."} for split UTF-8 fragments
+// or raw binary payloads so byte-level round-tripping remains lossless.
+type wireBytes []byte
+
+func (w wireBytes) MarshalJSON() ([]byte, error) {
+	if len(w) == 0 {
+		return []byte("null"), nil
+	}
+	if utf8.Valid(w) {
+		return json.Marshal(string(w))
+	}
+	return json.Marshal(struct {
+		Base64 string `json:"base64"`
+	}{
+		Base64: base64.StdEncoding.EncodeToString(w),
+	})
+}
+
+func (w *wireBytes) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*w = nil
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*w = wireBytes(s)
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var wrapped struct {
+			Base64 string `json:"base64"`
+		}
+		if err := json.Unmarshal(trimmed, &wrapped); err != nil {
+			return err
+		}
+		decoded, err := base64.StdEncoding.DecodeString(wrapped.Base64)
+		if err != nil {
+			return err
+		}
+		*w = wireBytes(decoded)
+		return nil
+	}
+	return fmt.Errorf("invalid wireBytes JSON: %s", string(trimmed))
+}
+
 // ChatFrame represents the decoded contents of one GetChatMessage stream frame.
 type ChatFrame struct {
-	Text          []byte          `json:"text,omitempty"`
-	Thinking      []byte          `json:"thinking,omitempty"`
-	Signature     []byte          `json:"signature,omitempty"`
+	Text          wireBytes       `json:"text,omitempty"`
+	Thinking      wireBytes       `json:"thinking,omitempty"`
+	Signature     wireBytes       `json:"signature,omitempty"`
 	SignatureType string          `json:"signature_type,omitempty"`
 	StopReason    *uint64         `json:"stop_reason,omitempty"`
 	Usage         []UsageRecord   `json:"usage,omitempty"`
