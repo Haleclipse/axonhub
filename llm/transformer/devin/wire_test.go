@@ -149,12 +149,13 @@ func TestParseUserStatus_MatchesRustFixture(t *testing.T) {
 }
 
 func TestConnectDecoder_FramesAndErrors(t *testing.T) {
-	// Build one normal frame carrying api_provider=87, model_uid, text; plus end-stream {}.
+	// Build one normal frame carrying api_provider=87, model_uid, field 13=1, text; plus end-stream {}.
 	var usage []byte
 	usage = appendVarintField(usage, 2, 10)
 	usage = appendVarintField(usage, 3, 5)
 	usage = appendVarintField(usage, 6, ProviderChatGPTPlan)
 	usage = appendStringField(usage, 9, "gpt-6-3-astra-high")
+	usage = appendVarintField(usage, 13, 1)
 	var protoFrame []byte
 	protoFrame = appendBytesField(protoFrame, 7, usage)
 	protoFrame = appendBytesField(protoFrame, 3, []byte("hello"))
@@ -171,12 +172,15 @@ func TestConnectDecoder_FramesAndErrors(t *testing.T) {
 	require.Equal(t, eventTypeFrame, ev1.Type)
 	// Valid UTF-8 text must serialize as a readable JSON string (not base64) for execution chunk logs.
 	require.Contains(t, string(ev1.Data), `"text":"hello"`)
+	require.Contains(t, string(ev1.Data), `"plan_billed_flag":1`)
 	var decoded ChatFrame
 	require.NoError(t, json.Unmarshal(ev1.Data, &decoded))
 	require.Equal(t, "hello", string(decoded.Text))
 	require.Len(t, decoded.Usage, 1)
 	require.Equal(t, ProviderChatGPTPlan, *decoded.Usage[0].APIProvider)
 	require.Equal(t, "gpt-6-3-astra-high", decoded.Usage[0].ModelUID)
+	require.NotNil(t, decoded.Usage[0].PlanBilledFlag)
+	require.Equal(t, uint64(1), *decoded.Usage[0].PlanBilledFlag)
 
 	require.True(t, dec.Next())
 	require.Equal(t, eventTypeEndStream, dec.Current().Type)

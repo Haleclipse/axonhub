@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -671,4 +672,171 @@ func TestStream_MultiPartReasoningStreamingAndAggregation(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, meta.Completed)
 	require.Len(t, resp.Choices[0].Message.ReasoningItems, len(sigChunks))
+}
+
+func TestStream_MidStreamAndFinalFrameProviderFallback(t *testing.T) {
+	t.Run("87 on initial frame then 66 on final frame triggers pause and records 66", func(t *testing.T) {
+		var fallbacks []FallbackEvent
+		var replies []ReplyEvent
+
+		events := []*httpclient.StreamEvent{
+			frameEvent(t, ChatFrame{
+				Usage: []UsageRecord{{
+					APIProvider:    lo.ToPtr(ProviderChatGPTPlan),
+					ModelUID:       "gpt-6-3-astra-xhigh",
+					PlanBilledFlag: lo.ToPtr(uint64(1)),
+				}},
+			}),
+			frameEvent(t, ChatFrame{Text: []byte("final answer")}),
+			// ChatGPT hit limit; Devin completed the reply on Devin credits (66) and omitted field 13.
+			frameEvent(t, ChatFrame{
+				StopReason: lo.ToPtr(uint64(0)),
+				Usage: []UsageRecord{{
+					APIProvider:     lo.ToPtr(ProviderDevinCredits),
+					InputTokens:     lo.ToPtr(uint64(500)),
+					CacheReadTokens: lo.ToPtr(uint64(239843)),
+					OutputTokens:    lo.ToPtr(uint64(181)),
+					ModelUID:        "gpt-6-3-astra-xhigh",
+				}},
+			}),
+			// Second trailing 66 frame must not double-fire onFallback.
+			frameEvent(t, ChatFrame{
+				Usage: []UsageRecord{{
+					APIProvider: lo.ToPtr(ProviderDevinCredits),
+				}},
+			}),
+			endEvent(nil),
+		}
+
+		opts := streamOptions{
+			model:      "gpt-6.3-astra",
+			planBilled: true,
+			strict:     true,
+			cooldown:   15 * time.Minute,
+			onFallback: func(ev FallbackEvent) { fallbacks = append(fallbacks, ev) },
+			onReply:    func(ev ReplyEvent) { replies = append(replies, ev) },
+		}
+
+		s := transformEventStream(opts, streams.SliceStream(events))
+		var text strings.Builder
+		for s.Next() {
+			c := s.Current()
+			if c != nil && c != llm.DoneResponse && len(c.Choices) > 0 && c.Choices[0].Delta != nil && c.Choices[0].Delta.Content.Content != nil {
+				text.WriteString(*c.Choices[0].Delta.Content.Content)
+			}
+		}
+		require.NoError(t, s.Err())
+		require.Equal(t, "final answer", text.String())
+
+		// onFallback must fire exactly once with 87 -> 66 and Aborted=false (content was already emitted).
+		require.Len(t, fallbacks, 1)
+		require.Equal(t, ProviderChatGPTPlan, fallbacks[0].InitialAPIProvider)
+		require.Equal(t, ProviderDevinCredits, fallbacks[0].APIProvider)
+		require.False(t, fallbacks[0].Aborted)
+		require.Equal(t, 15*time.Minute, fallbacks[0].Cooldown)
+
+		// onReply must report the final authoritative api_provider=66 (not initial 87).
+		require.Len(t, replies, 1)
+		require.True(t, replies[0].ProviderSeen)
+		require.Equal(t, ProviderDevinCredits, replies[0].APIProvider)
+		require.Equal(t, uint64(239843), replies[0].CacheReadTokens)
+		require.Equal(t, uint64(181), replies[0].OutputTokens)
+
+		// Aggregated execution response metadata must expose 87 -> 66 fallback and clear stale field 13.
+		tr, err := NewOutboundTransformerWithConfig(&Config{
+			APIKeyProvider: auth.NewStaticKeyProvider("devin-session-token$test"),
+			FallbackMode:   FallbackModeStrict,
+		})
+		require.NoError(t, err)
+		req, err := tr.TransformRequest(context.Background(), &llm.Request{
+			Model:    "gpt-6.3-astra",
+			Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hi")}}},
+		})
+		require.NoError(t, err)
+
+		body, meta, err := tr.AggregateStreamChunks(context.Background(), req, events)
+		require.NoError(t, err)
+		require.True(t, meta.Completed)
+
+		var parsed map[string]any
+		require.NoError(t, json.Unmarshal(body, &parsed))
+		devinMeta := parsed["devin"].(map[string]any)
+		require.Equal(t, float64(ProviderChatGPTPlan), devinMeta["initial_api_provider"])
+		require.Equal(t, float64(ProviderDevinCredits), devinMeta["api_provider"])
+		require.Equal(t, "devin_credits", devinMeta["billing_route"])
+		require.Equal(t, true, devinMeta["plan_fallback"])
+		_, hasField13 := devinMeta["plan_billed_flag"]
+		require.False(t, hasField13, "stale field 13 from initial 87 frame must be cleared on fallback to 66")
+	})
+
+	t.Run("87 then 66 before any content in strict mode still aborts immediately", func(t *testing.T) {
+		var fallbacks []FallbackEvent
+		events := []*httpclient.StreamEvent{
+			frameEvent(t, ChatFrame{
+				Usage: []UsageRecord{{APIProvider: lo.ToPtr(ProviderChatGPTPlan)}},
+			}),
+			frameEvent(t, ChatFrame{
+				Usage: []UsageRecord{{APIProvider: lo.ToPtr(ProviderDevinCredits)}},
+			}),
+			frameEvent(t, ChatFrame{Text: []byte("must not be emitted")}),
+			endEvent(nil),
+		}
+
+		s := transformEventStream(streamOptions{
+			model:      "gpt-6.3-astra",
+			planBilled: true,
+			strict:     true,
+			cooldown:   15 * time.Minute,
+			onFallback: func(ev FallbackEvent) { fallbacks = append(fallbacks, ev) },
+		}, streams.SliceStream(events))
+
+		for s.Next() {
+			t.Fatalf("unexpected chunk emitted before strict fallback abort: %+v", s.Current())
+		}
+		var respErr *llm.ResponseError
+		require.ErrorAs(t, s.Err(), &respErr)
+		require.Equal(t, http.StatusServiceUnavailable, respErr.StatusCode)
+		require.Equal(t, FallbackErrorCode, respErr.Detail.Code)
+		require.Len(t, fallbacks, 1)
+		require.Equal(t, ProviderChatGPTPlan, fallbacks[0].InitialAPIProvider)
+		require.Equal(t, ProviderDevinCredits, fallbacks[0].APIProvider)
+		require.True(t, fallbacks[0].Aborted)
+	})
+
+	t.Run("normal 87 reply with field 13 does not trigger fallback", func(t *testing.T) {
+		fallbackCount := 0
+		events := []*httpclient.StreamEvent{
+			frameEvent(t, ChatFrame{
+				Usage: []UsageRecord{{APIProvider: lo.ToPtr(ProviderChatGPTPlan), ModelUID: "gpt-6-3-astra-xhigh"}},
+			}),
+			frameEvent(t, ChatFrame{Text: []byte("ok")}),
+			frameEvent(t, ChatFrame{
+				StopReason: lo.ToPtr(uint64(0)),
+				Usage: []UsageRecord{{
+					APIProvider:    lo.ToPtr(ProviderChatGPTPlan),
+					InputTokens:    lo.ToPtr(uint64(10)),
+					OutputTokens:   lo.ToPtr(uint64(5)),
+					PlanBilledFlag: lo.ToPtr(uint64(1)),
+				}},
+			}),
+			endEvent(nil),
+		}
+
+		_, devinMeta, meta, err := aggregateEventsWithMeta(streamOptions{
+			model:      "gpt-6.3-astra",
+			planBilled: true,
+			strict:     true,
+			onFallback: func(FallbackEvent) { fallbackCount++ },
+		}, events, true)
+		require.NoError(t, err)
+		require.True(t, meta.Completed)
+		require.Zero(t, fallbackCount)
+		require.NotNil(t, devinMeta)
+		require.Nil(t, devinMeta.InitialAPIProvider)
+		require.Equal(t, ProviderChatGPTPlan, *devinMeta.APIProvider)
+		require.Equal(t, "chatgpt_plan", devinMeta.BillingRoute)
+		require.False(t, devinMeta.PlanFallback)
+		require.NotNil(t, devinMeta.PlanBilledFlag)
+		require.Equal(t, uint64(1), *devinMeta.PlanBilledFlag)
+	})
 }

@@ -28,7 +28,10 @@ import (
 	"github.com/looplj/axonhub/llm/transformer/devin"
 )
 
-const devinMaxTrustedResetHorizon = 8 * 24 * time.Hour
+const (
+	devinMaxTrustedResetHorizon = 8 * 24 * time.Hour
+	devinMaxFallbackBackoff     = 6 * time.Hour
+)
 
 // DevinGPTUsage captures ChatGPT-plan GPT token and estimated credit metrics.
 type DevinGPTUsage struct {
@@ -85,10 +88,11 @@ type devinChannelRuntime struct {
 	failures          int64
 	lastError         string
 	lastErrorAt       time.Time
-	lastProvider      uint64
-	lastAt            time.Time
-	lastFallback      time.Time
-	gpt               DevinGPTUsage
+	lastProvider         uint64
+	lastAt               time.Time
+	lastFallback         time.Time
+	consecutiveFallbacks int
+	gpt                  DevinGPTUsage
 	gptToday          DevinGPTUsage
 	gptDay            int64
 	gptSinceAt        time.Time
@@ -169,6 +173,7 @@ func ClearDevinRuntimePause(channelID int) {
 	if rt, ok := devinRuntimes[channelID]; ok {
 		rt.pausedUntil = time.Time{}
 		rt.pauseReason = ""
+		rt.consecutiveFallbacks = 0
 	}
 }
 
@@ -261,9 +266,9 @@ func GetDevinRuntimeSnapshot(channelID int) DevinRuntimeSnapshot {
 
 func recordDevinFallback(channelID int, ev devin.FallbackEvent) {
 	now := time.Now()
-	cooldown := ev.Cooldown
-	if cooldown <= 0 {
-		cooldown = devin.DefaultFallbackCooldown
+	baseCooldown := ev.Cooldown
+	if baseCooldown <= 0 {
+		baseCooldown = devin.DefaultFallbackCooldown
 	}
 	devinRuntimeMu.Lock()
 	defer devinRuntimeMu.Unlock()
@@ -277,6 +282,20 @@ func recordDevinFallback(channelID int, ev devin.FallbackEvent) {
 			rt.devinCredits++
 		} else {
 			rt.otherProvider++
+		}
+	}
+	// Only escalate consecutive-fallback backoff when the previous cooldown has
+	// expired (or on the first fallback) so concurrent in-flight replies from the
+	// same burst do not over-escalate the pause window.
+	if rt.consecutiveFallbacks == 0 || !rt.pausedUntil.After(now) {
+		rt.consecutiveFallbacks++
+	}
+	cooldown := baseCooldown
+	maxCooldown := max(baseCooldown, devinMaxFallbackBackoff)
+	for i := 1; i < rt.consecutiveFallbacks && cooldown < maxCooldown; i++ {
+		cooldown *= 2
+		if cooldown > maxCooldown {
+			cooldown = maxCooldown
 		}
 	}
 	until := now.Add(cooldown)
@@ -350,6 +369,7 @@ func recordDevinReply(channelID int, ev devin.ReplyEvent) {
 	rt.lastProvider = ev.APIProvider
 	switch ev.APIProvider {
 	case devin.ProviderChatGPTPlan:
+		rt.consecutiveFallbacks = 0
 		rt.chatgptPlan++
 		if rt.gptSinceAt.IsZero() {
 			rt.gptSinceAt = now
@@ -454,6 +474,7 @@ func buildDevinOutbound(ch *Channel, baseURL string, httpClient *httpclient.Http
 			recordDevinFallback(channelID, ev)
 			log.Warn(ctx, "devin channel fell back off ChatGPT plan, pausing",
 				log.Int("channel_id", channelID),
+				log.Int("initial_api_provider", int(ev.InitialAPIProvider)),
 				log.Int("api_provider", int(ev.APIProvider)),
 				log.Bool("aborted", ev.Aborted),
 				log.String("cooldown", ev.Cooldown.String()),

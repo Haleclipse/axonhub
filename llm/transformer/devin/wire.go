@@ -209,6 +209,8 @@ type UsageRecord struct {
 	CacheWriteTokens *uint64 `json:"cache_write_tokens,omitempty"`
 	CacheReadTokens  *uint64 `json:"cache_read_tokens,omitempty"`
 	ModelUID         string  `json:"model_uid,omitempty"`
+	// PlanBilledFlag maps ModelUsageStats field 13 (varint=1 observed on final ChatGPT-plan frames).
+	PlanBilledFlag *uint64 `json:"plan_billed_flag,omitempty"`
 }
 
 // ToolCallDelta represents one streamed tool call delta (frame field 6).
@@ -593,6 +595,8 @@ func parseUsageRecord(b []byte) UsageRecord {
 				rec.CacheReadTokens = &val
 			case 6:
 				rec.APIProvider = &val
+			case 13:
+				rec.PlanBilledFlag = &val
 			}
 		case protowire.BytesType:
 			v, m := protowire.ConsumeBytes(b)

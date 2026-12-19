@@ -24,13 +24,15 @@ import (
 // DevinResponseMeta captures upstream Devin protocol metadata exposed on aggregated
 // execution response bodies (and read by modelname.FromResponse for non-stream audit).
 type DevinResponseMeta struct {
-	ModelUID       string  `json:"model_uid,omitempty"`
-	CanonicalModel string  `json:"canonical_model,omitempty"`
-	APIProvider    *uint64 `json:"api_provider,omitempty"`
-	BillingRoute   string  `json:"billing_route,omitempty"`
-	PlanBilled     bool    `json:"plan_billed"`
-	PlanFallback   bool    `json:"plan_fallback,omitempty"`
-	StopReason     *uint64 `json:"stop_reason,omitempty"`
+	ModelUID           string  `json:"model_uid,omitempty"`
+	CanonicalModel     string  `json:"canonical_model,omitempty"`
+	InitialAPIProvider *uint64 `json:"initial_api_provider,omitempty"`
+	APIProvider        *uint64 `json:"api_provider,omitempty"`
+	BillingRoute       string  `json:"billing_route,omitempty"`
+	PlanBilled         bool    `json:"plan_billed"`
+	PlanFallback       bool    `json:"plan_fallback,omitempty"`
+	PlanBilledFlag     *uint64 `json:"plan_billed_flag,omitempty"`
+	StopReason         *uint64 `json:"stop_reason,omitempty"`
 }
 
 type aggregatedDevinResponse struct {
@@ -67,8 +69,16 @@ func buildDevinResponseMeta(opts streamOptions, p *eventProcessor) *DevinRespons
 	if p.providerSeen {
 		provider := p.provider
 		meta.APIProvider = &provider
+		if p.initialProvider != provider {
+			initial := p.initialProvider
+			meta.InitialAPIProvider = &initial
+		}
 		meta.BillingRoute = billingRouteName(true, provider)
-		meta.PlanFallback = opts.planBilled && provider != ProviderChatGPTPlan
+		meta.PlanFallback = p.fallbackTriggered || (opts.planBilled && provider != ProviderChatGPTPlan)
+	}
+	if p.usage.PlanBilledFlag != nil {
+		flag := *p.usage.PlanBilledFlag
+		meta.PlanBilledFlag = &flag
 	}
 	if p.stopReason != nil {
 		sr := *p.stopReason

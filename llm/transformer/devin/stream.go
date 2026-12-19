@@ -6,7 +6,8 @@
 //   llm/transformer/devin/outbound.go
 // 注意事项:
 //   对 gpt-* 计费模型，在收到首条 api_provider 之前必须暂存所有输出块；
-//   strict 模式下若 api_provider != 87 且未向客户端吐字，立即中断返回 FallbackError（503）并触发暂停回调。
+//   必须检查流中每一帧的 api_provider（不仅是首帧）：Devin 可能首帧乐观上报 87，ChatGPT 触顶后改用 Devin 额度跑完并在后续/尾帧上报 66。
+//   strict 模式下若发现 api_provider != 87 且未向客户端吐字，立即中断返回 FallbackError（503）并暂停账号；若已吐字则立即触发 onFallback 暂停账号止损，并按最终 api_provider 记账。
 //   Devin 输出 token 已包含思考 token，reasoning_tokens 保持 0。
 //   结束帧未到达或损坏必须报错，避免把截断的回复当成成功。
 
@@ -40,9 +41,10 @@ const (
 
 // FallbackEvent describes a detected fallback (api_provider != 87) reported via hook.
 type FallbackEvent struct {
-	APIProvider uint64
-	Aborted     bool
-	Cooldown    time.Duration
+	InitialAPIProvider uint64
+	APIProvider        uint64
+	Aborted            bool
+	Cooldown           time.Duration
 }
 
 // ReplyEvent reports completion metrics for a Devin reply (provider & token usage).
@@ -91,10 +93,12 @@ type eventProcessor struct {
 	id      string
 	created int64
 
-	providerSeen bool
-	provider     uint64
-	contentSent  bool
-	buffered     []*llm.Response
+	providerSeen      bool
+	initialProvider   uint64
+	provider          uint64
+	fallbackTriggered bool
+	contentSent       bool
+	buffered          []*llm.Response
 
 	pendingUTF8         []byte
 	pendingThinkingUTF8 []byte
@@ -192,17 +196,24 @@ func (p *eventProcessor) handleFrame(frame ChatFrame) ([]*llm.Response, error) {
 	var out []*llm.Response
 
 	for _, rec := range frame.Usage {
-		if !p.providerSeen && rec.APIProvider != nil {
-			p.providerSeen = true
+		if rec.APIProvider != nil && *rec.APIProvider != 0 {
+			if !p.providerSeen {
+				p.providerSeen = true
+				p.initialProvider = *rec.APIProvider
+			}
 			p.provider = *rec.APIProvider
 			if p.opts.planBilled && p.provider != ProviderChatGPTPlan {
 				abort := p.opts.strict && !p.contentSent
-				if p.opts.onFallback != nil {
-					p.opts.onFallback(FallbackEvent{
-						APIProvider: p.provider,
-						Aborted:     abort,
-						Cooldown:    p.opts.cooldown,
-					})
+				if !p.fallbackTriggered {
+					p.fallbackTriggered = true
+					if p.opts.onFallback != nil {
+						p.opts.onFallback(FallbackEvent{
+							InitialAPIProvider: p.initialProvider,
+							APIProvider:        p.provider,
+							Aborted:            abort,
+							Cooldown:           p.opts.cooldown,
+						})
+					}
 				}
 				if abort {
 					p.finished = true
@@ -217,7 +228,7 @@ func (p *eventProcessor) handleFrame(frame ChatFrame) ([]*llm.Response, error) {
 					}
 				}
 			}
-			// Gate passed (or lenient): flush any buffered chunks.
+			// Gate passed (or lenient / already emitted): flush any buffered chunks.
 			if len(p.buffered) > 0 {
 				out = append(out, p.buffered...)
 				p.buffered = nil
@@ -681,6 +692,12 @@ func mergeUsageRecord(dst *UsageRecord, src UsageRecord) {
 	}
 	if src.ModelUID != "" {
 		dst.ModelUID = src.ModelUID
+	}
+	if src.PlanBilledFlag != nil {
+		v := *src.PlanBilledFlag
+		dst.PlanBilledFlag = &v
+	} else if src.APIProvider != nil && *src.APIProvider != ProviderChatGPTPlan {
+		dst.PlanBilledFlag = nil
 	}
 }
 

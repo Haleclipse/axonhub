@@ -1,14 +1,19 @@
 package biz
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/objects"
+	"github.com/looplj/axonhub/llm"
+	"github.com/looplj/axonhub/llm/httpclient"
+	"github.com/looplj/axonhub/llm/streams"
 	"github.com/looplj/axonhub/llm/transformer/devin"
 )
 
@@ -214,4 +219,93 @@ func TestDevinRuntimePauseFallbackAndTokenChecks(t *testing.T) {
 	require.Equal(t, string(devin.PauseReasonAccountAccess), snap.PauseReason)
 	require.WithinDuration(t, time.Now().Add(30*time.Minute), *snap.PausedUntil, 5*time.Second)
 	require.Equal(t, beforeFailures+2, snap.Failures)
+}
+
+func TestDevinOutbound_FinalFrameFallbackPausesChannelAndCreditsDevin(t *testing.T) {
+	ctx := context.Background()
+	channelID := 99451
+	ch := &Channel{
+		Channel: &ent.Channel{
+			ID:      channelID,
+			Name:    "devin-mid-fallback",
+			Type:    channel.TypeDevin,
+			BaseURL: devin.DefaultBaseURL,
+			Credentials: objects.ChannelCredentials{
+				APIKey: "devin-session-token$midfallback",
+			},
+			Settings: &objects.ChannelSettings{
+				Devin: &objects.ChannelDevinSettings{
+					FallbackMode: string(devin.FallbackModeStrict),
+				},
+			},
+		},
+		cachedEnabledAPIKeys: []string{"devin-session-token$midfallback"},
+	}
+	ClearDevinRuntimePause(channelID)
+
+	tr, err := buildDevinOutbound(ch, devin.DefaultBaseURL, nil)
+	require.NoError(t, err)
+
+	req, err := tr.TransformRequest(ctx, &llm.Request{
+		Model:    "gpt-6.3-astra",
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hi")}}},
+	})
+	require.NoError(t, err)
+
+	// Simulate Frame #1 optimistic api_provider=87, text streamed, then final frame switches to 66.
+	events := []*httpclient.StreamEvent{
+		{Type: "frame", Data: []byte(`{"usage":[{"api_provider":87,"model_uid":"gpt-6-3-astra-xhigh"}]}`)},
+		{Type: "frame", Data: []byte(`{"text":"hello"}`)},
+		{Type: "frame", Data: []byte(`{"stop_reason":0,"usage":[{"api_provider":66,"input_tokens":50,"cache_read_tokens":200,"output_tokens":10}]}`)},
+		{Type: "end_stream", Data: []byte(`{}`)},
+	}
+
+	outStream, err := tr.TransformStream(ctx, req, streams.SliceStream(events))
+	require.NoError(t, err)
+	for outStream.Next() {
+		_ = outStream.Current()
+	}
+	require.NoError(t, outStream.Err())
+	require.NoError(t, outStream.Close())
+
+	// Channel must now be paused for fallback and counted under DevinCredits (not ChatGPTPlan).
+	require.True(t, IsDevinChannelPaused(ch.Channel, time.Now()))
+	snap := GetDevinRuntimeSnapshot(channelID)
+	require.Equal(t, string(devin.PauseReasonFallback), snap.PauseReason)
+	require.NotNil(t, snap.LastFallback)
+	require.Equal(t, devin.ProviderDevinCredits, snap.LastProvider)
+	require.Equal(t, int64(1), snap.DevinCredits)
+	require.Zero(t, snap.ChatGPTPlan)
+	require.Zero(t, snap.GPTRequests)
+	require.WithinDuration(t, time.Now().Add(devin.DefaultFallbackCooldown), *snap.PausedUntil, 5*time.Second)
+
+	// Consecutive fallback after cooldown expires escalates backoff (2x), and a
+	// subsequent ChatGPT-plan (87) success resets backoff back to 1x.
+	devinRuntimeMu.Lock()
+	devinRuntimes[channelID].pausedUntil = time.Now().Add(-time.Second)
+	devinRuntimeMu.Unlock()
+	recordDevinFallback(channelID, devin.FallbackEvent{
+		InitialAPIProvider: devin.ProviderChatGPTPlan,
+		APIProvider:        devin.ProviderDevinCredits,
+		Cooldown:           20 * time.Minute,
+	})
+	snap = GetDevinRuntimeSnapshot(channelID)
+	require.WithinDuration(t, time.Now().Add(40*time.Minute), *snap.PausedUntil, 5*time.Second)
+
+	recordDevinReply(channelID, devin.ReplyEvent{
+		Model:        "gpt-6.3-astra",
+		PlanBilled:   true,
+		ProviderSeen: true,
+		APIProvider:  devin.ProviderChatGPTPlan,
+	})
+	devinRuntimeMu.Lock()
+	devinRuntimes[channelID].pausedUntil = time.Now().Add(-time.Second)
+	devinRuntimeMu.Unlock()
+	recordDevinFallback(channelID, devin.FallbackEvent{
+		InitialAPIProvider: devin.ProviderChatGPTPlan,
+		APIProvider:        devin.ProviderDevinCredits,
+		Cooldown:           20 * time.Minute,
+	})
+	snap = GetDevinRuntimeSnapshot(channelID)
+	require.WithinDuration(t, time.Now().Add(20*time.Minute), *snap.PausedUntil, 5*time.Second)
 }
