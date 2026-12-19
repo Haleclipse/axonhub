@@ -215,7 +215,8 @@ func devinGetJSON(ctx context.Context, hc *httpclient.HttpClient, requestURL, to
 		WithMethod(http.MethodGet).
 		WithURL(requestURL).
 		WithBearerToken(token).
-		WithHeader("Accept", "application/json")
+		WithHeader("Accept", "application/json").
+		WithHeader("User-Agent", "")
 	if orgID != "" {
 		builder = builder.WithHeader("x-cog-org-id", orgID)
 	}

@@ -437,3 +437,86 @@ func TestExecutor_VerifyTokenAndAccountPauseCallbacks(t *testing.T) {
 	require.True(t, pauses[1].Pause.UntilReset)
 	require.True(t, pauses[1].Pause.WeeklyReset)
 }
+
+func TestOutbound_StrictHeaderAllowlistAndWireIsolation(t *testing.T) {
+	const secretToken = "devin-session-token$super-secret-token"
+	var seenHeaders http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/connect+proto")
+		// Emit a single valid Connect frame (provider=87, text="ok") + empty end_stream.
+		usage := appendVarintField(nil, 6, ProviderChatGPTPlan)
+		frame := appendBytesField(appendStringField(nil, 3, "ok"), 7, usage)
+		_, _ = w.Write(encodeConnectFrame(frame))
+		// End-of-stream frame: flag 0x02 + length 2 + "{}"
+		_, _ = w.Write([]byte{0x02, 0, 0, 0, 2, '{', '}'})
+	}))
+	defer srv.Close()
+
+	tr, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:        srv.URL,
+		APIKeyProvider: auth.NewStaticKeyProvider(secretToken),
+	})
+	require.NoError(t, err)
+	devinTr := tr.(*OutboundTransformer)
+	require.False(t, devinTr.AllowPassThroughBody(context.Background(), nil, nil))
+
+	req, err := devinTr.TransformRequest(context.Background(), &llm.Request{
+		Model: "gpt-6-sol",
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("ping")}},
+		},
+	})
+	require.NoError(t, err)
+
+	// TransformRequest emits exact Devin Connect-RPC headers without User-Agent and populates non-secret JSONBody.
+	require.Equal(t, "application/connect+proto", req.Headers.Get("Content-Type"))
+	require.Equal(t, "1", req.Headers.Get("Connect-Protocol-Version"))
+	require.Equal(t, "*/*", req.Headers.Get("Accept"))
+	require.Equal(t, "Basic "+secretToken+"-"+secretToken, req.Headers.Get("Authorization"))
+	require.NotEmpty(t, req.Headers.Get("Sentry-Trace"))
+	_, hasLoggedUA := req.Headers["User-Agent"]
+	require.False(t, hasLoggedUA)
+	require.NotEmpty(t, req.JSONBody)
+	require.Contains(t, string(req.JSONBody), `"client_name":"devin-cli"`)
+	require.Contains(t, string(req.JSONBody), `"client_version":"3000.17.16"`)
+	require.Contains(t, string(req.JSONBody), `"generation_config"`)
+	require.NotContains(t, string(req.JSONBody), secretToken)
+
+	// MergeInboundRequest must not copy any client headers into Devin's request.
+	inbound := &httpclient.Request{
+		Headers: http.Header{
+			"User-Agent":      []string{"codex_cli_rs/0.99.0"},
+			"X-Stainless-Os":  []string{"linux"},
+			"X-Title":         []string{"OpenCode"},
+			"Http-Referer":    []string{"https://example.com"},
+			"X-Custom-Header": []string{"leak"},
+		},
+	}
+	merged := httpclient.MergeInboundRequest(req, inbound)
+	_, hasMergedUA := merged.Headers["User-Agent"]
+	require.False(t, hasMergedUA)
+	require.Empty(t, merged.Headers.Get("X-Stainless-Os"))
+	require.Empty(t, merged.Headers.Get("X-Title"))
+	require.Empty(t, merged.Headers.Get("X-Custom-Header"))
+
+	// Even if a middleware or header override injects extra headers into req.Headers,
+	// prepareWireRequest must strip them and emit ONLY the 5 cpr-devin headers (with zero User-Agent on the wire).
+	merged.Headers.Set("User-Agent", "axonhub/1.0")
+	merged.Headers.Set("X-Injected-Override", "must-not-escape")
+
+	hc := httpclient.NewHttpClientWithClient(srv.Client())
+	exec := devinTr.CustomizeExecutor(hc)
+	resp, err := exec.Do(context.Background(), merged)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	_, wireHasUA := seenHeaders["User-Agent"]
+	require.False(t, wireHasUA, "Devin wire request must not send User-Agent")
+	require.Empty(t, seenHeaders.Get("X-Injected-Override"))
+	require.Equal(t, "application/connect+proto", seenHeaders.Get("Content-Type"))
+	require.Equal(t, "1", seenHeaders.Get("Connect-Protocol-Version"))
+	require.Equal(t, "*/*", seenHeaders.Get("Accept"))
+	require.Equal(t, "Basic "+secretToken+"-"+secretToken, seenHeaders.Get("Authorization"))
+	require.Equal(t, req.Headers.Get("Sentry-Trace"), seenHeaders.Get("Sentry-Trace"))
+}

@@ -515,7 +515,8 @@ func applyUserAgentPassThrough(outbound *PersistentOutboundTransformer) pipeline
 			request.Headers = make(http.Header)
 		}
 
-		if passThroughEnabled && (request.SkipInboundHeaderFilter == nil || !request.SkipInboundHeaderFilter("User-Agent")) {
+		uaBlocked := request.SkipInboundHeaderFilter != nil && request.SkipInboundHeaderFilter("User-Agent")
+		if passThroughEnabled && !uaBlocked {
 			// Pass-through enabled: use the original client's User-Agent, unless the
 			// outbound transformer explicitly owns and blocks inbound User-Agent.
 			if outbound.state.LlmRequest != nil && outbound.state.LlmRequest.RawRequest != nil {
@@ -523,11 +524,13 @@ func applyUserAgentPassThrough(outbound *PersistentOutboundTransformer) pipeline
 					request.Headers.Set("User-Agent", clientUA)
 				}
 			}
-		} else if request.Headers.Get("User-Agent") == "" {
-			// Pass-through disabled: use AxonHub's default User-Agent, unless the
-			// outbound transformer already set a provider-required one (e.g.
-			// GitHubCopilotChat on Copilot channels).
-			request.Headers.Set("User-Agent", "axonhub/1.0")
+		} else if !uaBlocked {
+			if _, hasUA := request.Headers["User-Agent"]; !hasUA {
+				// Pass-through disabled: use AxonHub's default User-Agent, unless the
+				// outbound transformer already owns User-Agent (either with a fixed value
+				// or an explicit empty omit sentinel).
+				request.Headers.Set("User-Agent", "axonhub/1.0")
+			}
 		}
 
 		return request, nil

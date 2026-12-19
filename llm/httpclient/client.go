@@ -507,8 +507,10 @@ func BuildHttpRequest(
 	if httpReq.Header == nil {
 		httpReq.Header = make(http.Header)
 	}
-	// Handle User-Agent header - only set default if not already present
-	if httpReq.Header.Get("User-Agent") == "" {
+	// Handle User-Agent header - only set default when the key is absent so
+	// transformers that explicitly set User-Agent to "" (Go net/http's sentinel
+	// for omitting the header) are respected on the wire.
+	if _, hasUA := httpReq.Header["User-Agent"]; !hasUA {
 		// No User-Agent set, use default
 		httpReq.Header.Set("User-Agent", "axonhub/1.0")
 	}

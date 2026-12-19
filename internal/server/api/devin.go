@@ -185,7 +185,8 @@ func (h *DevinHandlers) callJSON(
 	builder := httpclient.NewRequestBuilder().
 		WithMethod(method).
 		WithURL(requestURL).
-		WithHeader("Accept", "application/json")
+		WithHeader("Accept", "application/json").
+		WithHeader("User-Agent", "")
 	if token != "" {
 		builder = builder.WithBearerToken(token)
 	}
@@ -302,6 +303,7 @@ func (h *DevinHandlers) fetchEmail(ctx context.Context, hc *httpclient.HttpClien
 		WithHeader("Content-Type", "application/proto").
 		WithHeader("Connect-Protocol-Version", "1").
 		WithHeader("Accept", "*/*").
+		WithHeader("User-Agent", "").
 		WithBody(bytes.Clone(reqBytes)).
 		Build()
 	resp, err := hc.Do(reqCtx, req)

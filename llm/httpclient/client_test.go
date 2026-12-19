@@ -929,6 +929,15 @@ func TestBuildHttpRequest_UserAgentPassThrough(t *testing.T) {
 			},
 			wantUserAgent: "axonhub/1.0",
 		},
+		{
+			name: "explicit_empty_ua_sentinel_is_preserved",
+			request: &Request{
+				Method:  http.MethodPost,
+				URL:     "https://api.example.com/test",
+				Headers: http.Header{"User-Agent": []string{""}},
+			},
+			wantUserAgent: "",
+		},
 	}
 
 	for _, tt := range tests {
@@ -941,6 +950,23 @@ func TestBuildHttpRequest_UserAgentPassThrough(t *testing.T) {
 			require.Equal(t, tt.wantUserAgent, ua)
 		})
 	}
+
+	// Verify the explicit empty User-Agent sentinel omits the header on the real wire.
+	var receivedUA bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, receivedUA = r.Header["User-Agent"]
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	wireClient := NewHttpClientWithClient(srv.Client())
+	_, err := wireClient.Do(t.Context(), NewRequestBuilder().
+		WithMethod(http.MethodPost).
+		WithURL(srv.URL).
+		WithHeader("User-Agent", "").
+		Build())
+	require.NoError(t, err)
+	require.False(t, receivedUA, "explicit empty User-Agent sentinel must omit User-Agent header on the wire")
 }
 
 func TestHttpClientImpl_DoStream_RequestDecoderOverridesContentType(t *testing.T) {

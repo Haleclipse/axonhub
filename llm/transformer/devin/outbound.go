@@ -146,6 +146,65 @@ func (t *OutboundTransformer) APIFormat() llm.APIFormat {
 	return llm.APIFormatDevinChat
 }
 
+// AllowPassThroughBody explicitly disables body pass-through because Devin uses
+// Connect-RPC binary protobuf rather than the inbound JSON protocol.
+func (t *OutboundTransformer) AllowPassThroughBody(_ context.Context, _ *llm.Request, _ *httpclient.Request) bool {
+	return false
+}
+
+// skipAllInboundHeaders prevents MergeInboundRequest and PassThroughUserAgent from
+// leaking client/gateway headers onto Devin Connect-RPC requests.
+func skipAllInboundHeaders(_ string) bool {
+	return true
+}
+
+func newSentryTrace() string {
+	traceHex, err1 := randomHex(16)
+	spanHex, err2 := randomHex(8)
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	return traceHex + "-" + spanHex + "-1"
+}
+
+// devinChatHeaders builds the exact Connect-RPC header allowlist matching cpr-devin chat_http_request.
+func devinChatHeaders(token, sentryTrace string) http.Header {
+	headers := make(http.Header, 6)
+	headers.Set("Content-Type", "application/connect+proto")
+	headers.Set("Connect-Protocol-Version", "1")
+	headers.Set("Accept", "*/*")
+	if token != "" {
+		// Raw Basic token pair without base64, matching the official Devin CLI.
+		headers.Set("Authorization", "Basic "+token+"-"+token)
+	}
+	if sentryTrace != "" {
+		headers.Set("Sentry-Trace", sentryTrace)
+	}
+	return headers
+}
+
+type devinLoggedRequest struct {
+	ClientMetadata   devinLoggedClientMetadata   `json:"client_metadata"`
+	GenerationConfig devinLoggedGenerationConfig `json:"generation_config"`
+	*ChatRequest
+}
+
+type devinLoggedClientMetadata struct {
+	ClientName     string `json:"client_name"`
+	ClientVersion  string `json:"client_version"`
+	Lang           string `json:"lang"`
+	OS             string `json:"os"`
+	Channel        string `json:"channel"`
+	FingerprintLen int    `json:"fingerprint_len"`
+}
+
+type devinLoggedGenerationConfig struct {
+	MaxTokens   uint64  `json:"max_tokens"`
+	Temperature float64 `json:"temperature"`
+	TopK        uint64  `json:"top_k"`
+	TopP        float64 `json:"top_p"`
+}
+
 func (t *OutboundTransformer) accountKey(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:8])
@@ -174,24 +233,40 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal Devin chat request: %w", err)
 	}
-
-	headers := make(http.Header)
-	headers.Set("Content-Type", "application/json")
-	headers.Set("Accept", "*/*")
-	headers.Set("Connect-Protocol-Version", "1")
-	if token != "" {
-		// Raw Basic token pair without base64, matching the official Devin CLI.
-		headers.Set("Authorization", "Basic "+token+"-"+token)
+	jsonBody, err := json.Marshal(devinLoggedRequest{
+		ClientMetadata: devinLoggedClientMetadata{
+			ClientName:     clientName,
+			ClientVersion:  t.clientVersion,
+			Lang:           clientLang,
+			OS:             clientOSLinux,
+			Channel:        clientChannel,
+			FingerprintLen: 732,
+		},
+		GenerationConfig: devinLoggedGenerationConfig{
+			MaxTokens:   chatReq.MaxTokens,
+			Temperature: 1.0,
+			TopK:        40,
+			TopP:        float64(float32(0.95)),
+		},
+		ChatRequest: chatReq,
+	})
+	if err != nil {
+		jsonBody = body
 	}
 
+	headers := devinChatHeaders(token, newSentryTrace())
+
 	return &httpclient.Request{
-		Method:        http.MethodPost,
-		URL:           t.chatURL,
-		Headers:       headers,
-		Body:          body,
-		RequestType:   llm.RequestTypeChat.String(),
-		APIFormat:     llm.APIFormatDevinChat.String(),
-		StreamDecoder: newConnectDecoder,
+		Method:                  http.MethodPost,
+		URL:                     t.chatURL,
+		Headers:                 headers,
+		ContentType:             "application/connect+proto",
+		Body:                    body,
+		JSONBody:                jsonBody,
+		RequestType:             llm.RequestTypeChat.String(),
+		APIFormat:               llm.APIFormatDevinChat.String(),
+		StreamDecoder:           newConnectDecoder,
+		SkipInboundHeaderFilter: skipAllInboundHeaders,
 	}, nil
 }
 
@@ -337,21 +412,21 @@ func (e *devinExecutor) prepareWireRequest(ctx context.Context, req *httpclient.
 
 	wire := *req
 	wire.Body = framed
-	wire.Headers = req.Headers.Clone()
-	if wire.Headers == nil {
-		wire.Headers = make(http.Header)
+	wire.ContentType = "application/connect+proto"
+	// Build a fresh header allowlist matching cpr-devin chat_http_request so no
+	// external/client headers (User-Agent, X-Stainless-*, header overrides, etc.)
+	// can leak onto the Connect-RPC wire request.
+	sentryTrace := ""
+	if !moveSystem && req.Headers != nil {
+		sentryTrace = req.Headers.Get("Sentry-Trace")
 	}
-	wire.Headers.Set("Content-Type", "application/connect+proto")
-	wire.Headers.Set("Connect-Protocol-Version", "1")
-	wire.Headers.Set("Accept", "*/*")
-	if token != "" {
-		wire.Headers.Set("Authorization", "Basic "+token+"-"+token)
+	if sentryTrace == "" {
+		sentryTrace = newSentryTrace()
 	}
-	if traceHex, err := randomHex(16); err == nil {
-		if spanHex, err := randomHex(8); err == nil {
-			wire.Headers.Set("Sentry-Trace", traceHex+"-"+spanHex+"-1")
-		}
-	}
+	wire.Headers = devinChatHeaders(token, sentryTrace)
+	// Explicit empty User-Agent tells Go net/http (and httpclient.BuildHttpRequest)
+	// to omit the User-Agent header completely, matching cpr-devin/reqwest.
+	wire.Headers["User-Agent"] = []string{""}
 	wire.StreamDecoder = newConnectDecoder
 	return &wire, len(protoBytes)
 }
@@ -617,6 +692,7 @@ func FetchUserStatusWithClient(ctx context.Context, hc *httpclient.HttpClient, b
 		WithHeader("Content-Type", "application/proto").
 		WithHeader("Connect-Protocol-Version", "1").
 		WithHeader("Accept", "*/*").
+		WithHeader("User-Agent", "").
 		WithBody(bytes.Clone(reqBytes)).
 		Build()
 
@@ -680,6 +756,7 @@ func fetchUserStatusStdlib(ctx context.Context, httpClient *http.Client, baseURL
 	httpReq.Header.Set("Content-Type", "application/proto")
 	httpReq.Header.Set("Connect-Protocol-Version", "1")
 	httpReq.Header.Set("Accept", "*/*")
+	httpReq.Header["User-Agent"] = []string{""}
 
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
