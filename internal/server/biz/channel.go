@@ -608,6 +608,7 @@ func (svc *ChannelService) createChannel(ctx context.Context, input ent.CreateCh
 		if err := validateDevinBaseURL(lo.FromPtr(input.BaseURL)); err != nil {
 			return nil, err
 		}
+		normalizeDevinSettings(input.Settings)
 	}
 
 	if err := NormalizeAPIKeyAutoDisableRules(input.Policies); err != nil {
@@ -1112,6 +1113,7 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 		if err := validateDevinBaseURL(effectiveBaseURL); err != nil {
 			return nil, err
 		}
+		normalizeDevinSettings(input.Settings)
 	}
 
 	// Check if name is being updated and if it conflicts with existing channels

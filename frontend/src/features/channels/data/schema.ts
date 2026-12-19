@@ -396,9 +396,14 @@ export const channelRealtimeSchema = z.union([z.object({
 }), z.object({ enabled: z.literal(false), protocol: z.literal(''), baseURL: z.literal(''), path: z.literal(''), handshakeTimeoutMs: z.null().optional(), clientEventsPerSecond: z.number().int().min(256).max(4096).optional().nullable() })]);
 export type ChannelRealtime = z.infer<typeof channelRealtimeSchema>;
 
+// Backend stores FallbackMode as a plain Go string ("" when unset) and GraphQL
+// emits it verbatim; normalize empty/unrecognized values to "strict" instead of
+// rejecting the whole channel list query (same convention as apiKeyStrategy below).
+// Tolerate any non-negative int for fallbackCooldownMinutes on reads so a 0
+// ("default 20 min") persisted by API clients cannot break channel loading.
 export const channelDevinSettingsSchema = z.object({
-  fallbackMode: z.enum(['strict', 'lenient']).optional().nullable(),
-  fallbackCooldownMinutes: z.number().int().min(1).max(1440).optional().nullable(),
+  fallbackMode: z.enum(['strict', 'lenient']).catch('strict').nullable().optional(),
+  fallbackCooldownMinutes: z.number().int().min(0).optional().nullable(),
   clientVersion: z.string().optional().nullable(),
   pausedUntil: z.string().optional().nullable(),
   pauseReason: z.string().optional().nullable(),

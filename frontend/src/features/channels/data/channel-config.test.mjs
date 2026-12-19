@@ -605,6 +605,8 @@ test('Devin exposes channel type, default models, settings, quota typing, and lo
 
   assert.match(schema, /apiFormatSchema[\s\S]*'devin\/chat'/);
   assert.match(schema, /channelTypeSchema[\s\S]*'devin'/);
+  assert.match(schema, /channelDevinSettingsSchema[\s\S]*fallbackMode:\s*z\.enum\(\['strict',\s*'lenient'\]\)\.catch\('strict'\)\.nullable\(\)\.optional\(\)/);
+  assert.match(schema, /channelDevinSettingsSchema[\s\S]*fallbackCooldownMinutes:\s*z\.number\(\)\.int\(\)\.min\(0\)\.optional\(\)\.nullable\(\)/);
   assert.match(schema, /channelSettingsSchema[\s\S]*devin:\s*channelDevinSettingsSchema/);
   assert.match(channelsConfig, /devin:\s*{[\s\S]*baseURL:\s*'https:\/\/server\.codeium\.com'[\s\S]*apiFormat:\s*'devin\/chat'/);
   assert.match(channelsConfig, /'swe-2\.1'/);

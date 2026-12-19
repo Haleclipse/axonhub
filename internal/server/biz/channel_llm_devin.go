@@ -22,6 +22,7 @@ import (
 
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/log"
+	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/transformer"
 	"github.com/looplj/axonhub/llm/transformer/devin"
@@ -123,6 +124,22 @@ func validateDevinBaseURL(rawURL string) error {
 		return fmt.Errorf("Devin base URL must use HTTPS")
 	}
 	return nil
+}
+
+// normalizeDevinSettings canonicalizes Devin settings before persistence so
+// GraphQL never emits an empty FallbackMode string for configured channels.
+func normalizeDevinSettings(settings *objects.ChannelSettings) {
+	if settings == nil || settings.Devin == nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(settings.Devin.FallbackMode)) {
+	case string(devin.FallbackModeLenient):
+		settings.Devin.FallbackMode = string(devin.FallbackModeLenient)
+	default:
+		settings.Devin.FallbackMode = string(devin.FallbackModeStrict)
+	}
+	settings.Devin.ClientVersion = strings.TrimSpace(settings.Devin.ClientVersion)
+	settings.Devin.PauseReason = strings.TrimSpace(settings.Devin.PauseReason)
 }
 
 // IsDevinChannelPaused reports whether a Devin channel is currently paused

@@ -69,7 +69,9 @@ func (i *UpdateChannelSettingsInput) Apply(base *objects.ChannelSettings) object
 		merged.Realtime = i.Realtime
 	}
 	if i.Devin != nil {
-		merged.Devin = i.Devin
+		cp := *i.Devin
+		merged.Devin = &cp
+		normalizeDevinSettings(&merged)
 	}
 
 	if i.ExtraModelPrefix != nil {

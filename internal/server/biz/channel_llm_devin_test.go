@@ -21,6 +21,31 @@ func TestValidateDevinBaseURL(t *testing.T) {
 	require.Error(t, validateDevinBaseURL("https://"))
 }
 
+func TestNormalizeDevinSettings(t *testing.T) {
+	// Empty or unknown fallbackMode normalizes to "strict"; whitespace is trimmed.
+	s := &objects.ChannelSettings{
+		Devin: &objects.ChannelDevinSettings{
+			FallbackMode:  "",
+			ClientVersion: " 3000.17.16 ",
+			PauseReason:   " manual ",
+		},
+	}
+	normalizeDevinSettings(s)
+	require.Equal(t, "strict", s.Devin.FallbackMode)
+	require.Equal(t, "3000.17.16", s.Devin.ClientVersion)
+	require.Equal(t, "manual", s.Devin.PauseReason)
+
+	s2 := &objects.ChannelSettings{
+		Devin: &objects.ChannelDevinSettings{FallbackMode: " LENIENT "},
+	}
+	normalizeDevinSettings(s2)
+	require.Equal(t, "lenient", s2.Devin.FallbackMode)
+
+	// Nil settings and nil Devin block are safe no-ops.
+	normalizeDevinSettings(nil)
+	normalizeDevinSettings(&objects.ChannelSettings{})
+}
+
 func TestDevinBuiltInModels(t *testing.T) {
 	models := devinBuiltInModels()
 	require.Len(t, models, len(devin.Models))
