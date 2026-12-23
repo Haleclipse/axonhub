@@ -213,6 +213,51 @@ func TestStream_CustomToolTruncatedAndMalformed(t *testing.T) {
 	// Broken right at the start: the raw wrapper must not be handed over as the patch.
 	_, _, err = run(`{"input":"\q oops"}`, nil)
 	require.Error(t, err)
+
+	// Invalid escape must fail even when stop_reason indicates truncation.
+	_, _, err = run(`{"input":"*** Begin Patch\q oops`, &maxTokens)
+	require.Error(t, err)
+
+	// Trailing garbage after a closed input string must be rejected.
+	_, _, err = run(`{"input":"*** Begin Patch" trailing garbage`, nil)
+	require.Error(t, err)
+
+	// Truncated inside an extra field after a closed input string still keeps the decoded input.
+	input, finish, err = run(`{"input":"*** Begin Patch","timeout":`, &maxTokens)
+	require.NoError(t, err)
+	require.Equal(t, "length", finish)
+	require.Equal(t, "*** Begin Patch", input)
+
+	// Incomplete wrapper prefix without truncation must not pass raw JSON fragments to the tool.
+	_, _, err = run(`{"input":`, nil)
+	require.Error(t, err)
+}
+
+func TestStream_CustomToolRouteEmptyNameFallsBackToWireName(t *testing.T) {
+	routes := map[string]ToolRouteKV{
+		"apply_patch": {WireName: "apply_patch", Name: "", Custom: true},
+	}
+	p := newEventProcessor(streamOptions{model: "swe-2.1", routes: routes})
+	events := append(customCallFrames(t, "c1", "apply_patch", wrapInput(t, "patch-body"), 6), endEvent(nil))
+	var chunks []*llm.Response
+	for _, ev := range events {
+		out, err := p.processEvent(ev)
+		require.NoError(t, err)
+		chunks = append(chunks, out...)
+	}
+	require.Equal(t, "patch-body", customInputOf(chunks))
+	for _, c := range chunks {
+		for _, ch := range c.Choices {
+			if ch.Delta == nil {
+				continue
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				if tc.ResponseCustomToolCall != nil {
+					require.Equal(t, "apply_patch", tc.ResponseCustomToolCall.Name)
+				}
+			}
+		}
+	}
 }
 
 func TestStream_UnnamedCallDoesNotSwallowLaterCalls(t *testing.T) {

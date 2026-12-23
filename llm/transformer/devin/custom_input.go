@@ -89,15 +89,23 @@ loop:
 // contradicts what was already sent, so the call must not be reported as successful.
 func (s *customInputStream) finish(raw string, truncated bool) (rest string, ok bool) {
 	sent := s.sent.String()
-	if !json.Valid([]byte(strings.TrimSpace(raw))) {
-		if truncated || s.state == customInputDone {
-			// Cut off mid-call, or the input string itself was complete: keep what was decoded.
-			if sent != "" || s.state != customInputFallback {
+	trimmed := strings.TrimSpace(raw)
+	if !json.Valid([]byte(trimmed)) {
+		if s.state == customInputDone {
+			// The input string itself finished cleanly; allow a missing closing brace
+			// (or truncation inside a trailing field), but reject unexpected trailing garbage.
+			tail := strings.TrimSpace(raw[s.pos:])
+			if tail == "" || (truncated && strings.HasPrefix(tail, ",")) {
 				return "", true
 			}
+			return "", false
 		}
-		// pos > 0 means the wrapper was recognized, so raw is a broken wrapper and not plain text.
-		if sent != "" || s.pos > 0 {
+		if truncated && s.state != customInputFallback {
+			// Cut off mid-call before any invalid escape: keep what was decoded.
+			return "", true
+		}
+		// Reject a recognized wrapper or partial wrapper prefix (e.g. `{"input":`) that is invalid JSON.
+		if sent != "" || s.pos > 0 || (s.state == customInputPrefix && trimmed != "") {
 			return "", false
 		}
 	}

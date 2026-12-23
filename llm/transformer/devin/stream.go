@@ -366,6 +366,8 @@ func (p *eventProcessor) streamToolCalls(out []*llm.Response) []*llm.Response {
 		route, ok := p.opts.routes[call.name]
 		if !ok {
 			route = ToolRouteKV{WireName: call.name, Name: call.name}
+		} else if route.Name == "" {
+			route.Name = call.name
 		}
 		if !call.opened {
 			// In JSON mode, flush any commentary text collected before the first tool call.
