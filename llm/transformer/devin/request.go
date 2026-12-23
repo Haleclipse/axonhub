@@ -864,6 +864,28 @@ func ensureLastAssistant(turns []Turn) ([]Turn, int) {
 	return turns, len(turns) - 1
 }
 
+// reasoningTurn returns the assistant turn that a replayed reasoning item belongs to.
+// Devin sends the signature last, so clients replay it after the tool calls of the same reply,
+// and the Responses inbound hoists the tool results in front of it. A message that carries only
+// reasoning therefore belongs to the calls before those results, not to the next reply.
+func reasoningTurn(turns []Turn, reasoningOnly bool) ([]Turn, int) {
+	if reasoningOnly {
+		i := len(turns) - 1
+		for i >= 0 && turns[i].Source == 4 {
+			i--
+		}
+		if i >= 0 && i < len(turns)-1 && turns[i].Source == 2 && len(turns[i].ToolCalls) > 0 && len(turns[i].Signature) == 0 {
+			return turns, i
+		}
+	}
+	turns, idx := ensureLastAssistant(turns)
+	if len(turns[idx].Signature) > 0 {
+		turns = append(turns, Turn{Source: 2})
+		idx = len(turns) - 1
+	}
+	return turns, idx
+}
+
 func isJSONObject(raw string) bool {
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
@@ -999,10 +1021,8 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 	)
 
 	flushDeferred := func() {
-		if len(pendingCalls) == 0 && len(deferredSystem) > 0 {
-			turns = append(turns, deferredSystem...)
-			deferredSystem = nil
-		}
+		turns = append(turns, deferredSystem...)
+		deferredSystem = nil
 	}
 
 	for i, msg := range llmReq.Messages {
@@ -1030,6 +1050,8 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 
 		case "assistant":
 			var idx int
+			text, _, _ := extractMessageContent(msg.Content)
+			reasoningOnly := text == "" && len(msg.ToolCalls) == 0
 			// Replay Devin reasoning items scoped to the same account/model.
 			for _, item := range msg.ReasoningItems {
 				if item.Signature == "" {
@@ -1047,11 +1069,7 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 					parts.reset()
 				}
 				if rp, ok := DecodeReasoning(enc); ok && rp.Origin == origin {
-					turns, idx = ensureLastAssistant(turns)
-					if len(turns[idx].Signature) > 0 {
-						turns = append(turns, Turn{Source: 2})
-						idx = len(turns) - 1
-					}
+					turns, idx = reasoningTurn(turns, reasoningOnly)
 					turns[idx].Thinking = rp.Thinking
 					turns[idx].Signature = rp.Signature
 					turns[idx].SignatureType = rp.SignatureType
@@ -1060,11 +1078,7 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 			}
 			if len(msg.ReasoningItems) == 0 && msg.ReasoningSignature != nil && *msg.ReasoningSignature != "" {
 				if rp, ok := DecodeReasoning(*msg.ReasoningSignature); ok && rp.Origin == origin {
-					turns, idx = ensureLastAssistant(turns)
-					if len(turns[idx].Signature) > 0 {
-						turns = append(turns, Turn{Source: 2})
-						idx = len(turns) - 1
-					}
+					turns, idx = reasoningTurn(turns, reasoningOnly)
 					turns[idx].Thinking = rp.Thinking
 					turns[idx].Signature = rp.Signature
 					turns[idx].SignatureType = rp.SignatureType
@@ -1072,7 +1086,6 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 				}
 			}
 
-			text, _, _ := extractMessageContent(msg.Content)
 			if text != "" {
 				turns, idx = ensureLastAssistant(turns)
 				if turns[idx].Text == "" {
@@ -1141,12 +1154,15 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 			if matched >= 0 {
 				pendingCalls = append(pendingCalls[:matched], pendingCalls[matched+1:]...)
 				turns = append(turns, Turn{Source: 4, Text: text, ToolCallID: callID, Images: images})
-				flushDeferred()
+				if len(pendingCalls) == 0 {
+					flushDeferred()
+				}
 			} else {
 				turns = append(turns, Turn{Source: 1, Text: text, Images: images})
 			}
 
 		default: // "user"
+			// A call that never got its result (interrupted turn) must not hold these back.
 			flushDeferred()
 			text, images, dropped := extractMessageContent(msg.Content)
 			if dropped && i == lastUserIdx {
