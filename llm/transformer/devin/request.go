@@ -422,6 +422,22 @@ func (ts *toolSet) wireName(namespace, name string) string {
 	return qualifyToolName(namespace, name)
 }
 
+// uniqueWireName finds a namespaced tool by its bare name when exactly one tool has it;
+// the unified tool_choice carries no namespace.
+func (ts *toolSet) uniqueWireName(name string) string {
+	found := ""
+	for key, wire := range ts.aliases {
+		if key.name != name {
+			continue
+		}
+		if found != "" {
+			return ""
+		}
+		found = wire
+	}
+	return found
+}
+
 func (ts *toolSet) addLLMTool(tool llm.Tool) {
 	if tool.ResponseCustomTool != nil && tool.ResponseCustomTool.Name != "" {
 		ns := routeNamespace(tool.Function.Namespace)
@@ -925,6 +941,9 @@ func convertToolChoice(tc *llm.ToolChoice, ts *toolSet) (*ToolChoice, error) {
 				wire = ts.wireName("", name)
 			}
 			if _, ok := ts.routes[wire]; !ok {
+				wire = ts.uniqueWireName(name)
+			}
+			if _, ok := ts.routes[wire]; !ok {
 				return nil, fmt.Errorf("%w: tool_choice references unknown tool %q", transformer.ErrInvalidRequest, name)
 			}
 			return &ToolChoice{Tool: wire}, nil
@@ -1000,6 +1019,14 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 	ts := newToolSet()
 	for _, tool := range llmReq.Tools {
 		ts.addLLMTool(tool)
+	}
+	codex := readCodexItems(llmReq)
+	for _, tool := range codex.tools {
+		ts.addCodexTool(tool, "")
+	}
+	effort := llmReq.ReasoningEffort
+	if codex.effort != "" {
+		effort = codex.effort
 	}
 
 	// Find the last user message index so unsupported attachments only fail the current turn.
@@ -1182,6 +1209,9 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 		}
 	}
 	flushDeferred()
+	if codex.compaction {
+		turns = append(turns, Turn{Source: 1, Text: compactionPrompt})
+	}
 
 	// Drop thinking-only assistant turns (Devin rejects them with invalid_argument).
 	filtered := turns[:0]
@@ -1238,6 +1268,9 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 	toolChoice, err := convertToolChoice(llmReq.ToolChoice, ts)
 	if err != nil {
 		return nil, err
+	}
+	if codex.compaction {
+		toolChoice = &ToolChoice{Mode: "none"}
 	}
 
 	// Derive session ID before splitting systemParts so the key sees all leading instructions.
@@ -1300,6 +1333,7 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 	}
 	finalSystem := strings.Join(combined, "\n\n")
 
+	shrinkImages(turns, imageShrinkThreshold)
 	prompts := make([]WirePrompt, len(turns))
 	for i, t := range turns {
 		prompts[i] = WirePrompt{
@@ -1318,8 +1352,8 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 
 	return &ChatRequest{
 		Model:           llmReq.Model,
-		ModelUID:        ModelUID(llmReq.Model, llmReq.ReasoningEffort),
-		ReasoningEffort: EffortSuffix(llmReq.Model, llmReq.ReasoningEffort),
+		ModelUID:        ModelUID(llmReq.Model, effort),
+		ReasoningEffort: EffortSuffix(llmReq.Model, effort),
 		SystemPrompt:    finalSystem,
 		ToolChoice:      toolChoice,
 		Prompts:         prompts,
@@ -1329,8 +1363,9 @@ func buildChatRequest(llmReq *llm.Request, accountKey string, state *SessionStat
 		SessionID:       sessionID,
 		PolicyKey:       policyKey,
 		TurnIndex:       turnIndex,
-		JSONOutput:      formatInstr != "",
+		JSONOutput:      formatInstr != "" && !codex.compaction,
 		JSONCheck:       jsonCheck,
+		Compaction:      codex.compaction,
 		ToolRoutes:      ts.routeList(),
 		PlanBilled:      IsPlanModel(llmReq.Model),
 	}, nil

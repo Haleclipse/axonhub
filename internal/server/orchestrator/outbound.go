@@ -773,7 +773,8 @@ func (p *PersistentOutboundTransformer) TransformRequest(ctx context.Context, ll
 	} else {
 		httpRequest.APIFormat = string(outboundFormat)
 	}
-	if hasAdditionalTools && !isResponsesFormat(outboundFormat) && outboundFormat != llm.APIFormatOpenAIResponseCompact {
+	// The Devin transformer reads additional_tools itself.
+	if hasAdditionalTools && !isResponsesFormat(outboundFormat) && outboundFormat != llm.APIFormatOpenAIResponseCompact && outboundFormat != llm.APIFormatDevinChat {
 		return nil, fmt.Errorf(
 			"%w: %w: additional_tools input items cannot be converted to %s",
 			transformer.ErrUnsupportedConversion,

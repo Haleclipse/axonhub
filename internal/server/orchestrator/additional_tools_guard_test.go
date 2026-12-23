@@ -25,6 +25,7 @@ func TestPersistentOutboundTransformer_TransformRequest_RejectsAdditionalToolsFo
 		{name: "gemini", candidateFormat: llm.APIFormatGeminiContents, returnedFormat: "", wantUnsupported: true},
 		{name: "returned format overrides responses candidate", candidateFormat: llm.APIFormatOpenAIResponse, returnedFormat: llm.APIFormatOpenAIChatCompletion, wantUnsupported: true},
 		{name: "responses", candidateFormat: llm.APIFormatOpenAIResponse, returnedFormat: "", wantUnsupported: false},
+		{name: "devin", candidateFormat: llm.APIFormatDevinChat, returnedFormat: "", wantUnsupported: false},
 		{name: "compact", candidateFormat: llm.APIFormatOpenAIResponseCompact, returnedFormat: "", wantUnsupported: false},
 		{name: "returned responses overrides chat candidate", candidateFormat: llm.APIFormatOpenAIChatCompletion, returnedFormat: llm.APIFormatOpenAIResponse, wantUnsupported: false},
 	}

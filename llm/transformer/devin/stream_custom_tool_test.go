@@ -230,7 +230,7 @@ func TestStream_CustomToolAggregationParallelAndStrictGate(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, out)
 	}
-	provider := uint64(ProviderChatGPTPlan)
+	provider := ProviderChatGPTPlan
 	gate := frameEvent(t, ChatFrame{Usage: []UsageRecord{{APIProvider: &provider}}})
 	out, err := p.processEvent(gate)
 	require.NoError(t, err)

@@ -2,6 +2,7 @@
 // 关联文件:
 //   llm/transformer/devin/decoder.go
 //   llm/transformer/devin/custom_input.go
+//   llm/transformer/devin/codex_items.go
 //   llm/transformer/devin/aggregate.go
 //   llm/transformer/devin/errors.go
 //   llm/transformer/devin/outbound.go
@@ -69,6 +70,7 @@ type streamOptions struct {
 	cooldown     time.Duration
 	jsonOutput   bool
 	jsonCheck    *JSONCheck
+	compaction   bool
 	routes       map[string]ToolRouteKV
 	requestBytes int
 	onFallback     func(FallbackEvent)
@@ -253,7 +255,7 @@ func (p *eventProcessor) handleFrame(frame ChatFrame) ([]*llm.Response, error) {
 		delta := takeValidUTF8(&p.pendingUTF8, frame.Text)
 		if delta != "" {
 			p.hasOutput = true
-			if p.opts.jsonOutput {
+			if p.opts.jsonOutput || p.opts.compaction {
 				p.heldText.WriteString(delta)
 			} else {
 				out = p.emitOrBuffer(out, p.chunk(&llm.Message{Content: llm.MessageContent{Content: &delta}}))
@@ -275,7 +277,8 @@ func (p *eventProcessor) handleFrame(frame ChatFrame) ([]*llm.Response, error) {
 	for _, tc := range frame.ToolCalls {
 		p.addToolCallDelta(tc)
 	}
-	if len(frame.ToolCalls) > 0 {
+	// A compaction reply is only a summary; tool_choice is none, so drop stray calls.
+	if len(frame.ToolCalls) > 0 && !p.opts.compaction {
 		out = p.streamToolCalls(out)
 	}
 
@@ -454,11 +457,15 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 		rest := string(p.pendingUTF8)
 		p.pendingUTF8 = nil
 		p.hasOutput = true
-		if p.opts.jsonOutput {
+		if p.opts.jsonOutput || p.opts.compaction {
 			p.heldText.WriteString(rest)
 		} else {
 			out = append(out, p.chunk(&llm.Message{Content: llm.MessageContent{Content: &rest}}))
 		}
+	}
+
+	if p.opts.compaction {
+		return p.completeCompaction(out)
 	}
 
 	truncated := p.stopReason != nil && (*p.stopReason == 1 || *p.stopReason == 3 || *p.stopReason == 11)
@@ -621,7 +628,37 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 	case hasValidCalls:
 		finishReason = "tool_calls"
 	}
-	resp := p.chunk(&finalMsg)
+	return p.finishReply(out, &finalMsg, finishReason), nil
+}
+
+// completeCompaction wraps the held summary in the single compaction item Codex expects.
+func (p *eventProcessor) completeCompaction(out []*llm.Response) ([]*llm.Response, error) {
+	summary := strings.TrimSpace(p.heldText.String())
+	p.heldText.Reset()
+	if summary == "" {
+		return nil, &llm.ResponseError{
+			StatusCode: http.StatusBadGateway,
+			Detail: llm.ErrorDetail{
+				Message: "upstream returned an empty compaction summary",
+				Type:    string(FailureUnavailable),
+			},
+		}
+	}
+	out = append(out, p.chunk(&llm.Message{Content: llm.MessageContent{
+		MultipleContent: []llm.MessageContentPart{{
+			Type: "compaction",
+			Compact: &llm.CompactContent{
+				ID:               "cmp_" + p.id[6:14],
+				EncryptedContent: EncodeCompaction(summary),
+			},
+		}},
+	}}))
+	return p.finishReply(out, &llm.Message{}, "stop"), nil
+}
+
+// finishReply appends the terminal chunk with usage and reports the finished reply.
+func (p *eventProcessor) finishReply(out []*llm.Response, finalMsg *llm.Message, finishReason string) []*llm.Response {
+	resp := p.chunk(finalMsg)
 	resp.Choices[0].FinishReason = &finishReason
 	resp.Usage = convertDevinUsage(p.usage)
 	out = append(out, resp)
@@ -648,7 +685,7 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 		p.opts.onReply(ev)
 	}
 
-	return out, nil
+	return out
 }
 
 // customToolChunk builds one streamed piece of a custom tool call. The first piece has an

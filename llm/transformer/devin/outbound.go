@@ -405,6 +405,7 @@ func (t *OutboundTransformer) streamOptionsFromBody(ctx context.Context, body []
 		cooldown:     t.fallbackCooldown,
 		jsonOutput:   chatReq.JSONOutput,
 		jsonCheck:    chatReq.JSONCheck,
+		compaction:   chatReq.Compaction,
 		routes:       routes,
 		requestBytes: requestBytes,
 	}
@@ -508,6 +509,21 @@ func (e *devinExecutor) pausedError() *llm.ResponseError {
 	}
 }
 
+// requestTooLargeError is a 413 so the pipeline does not upload the same oversized body again.
+func requestTooLargeError(size int) *llm.ResponseError {
+	return &llm.ResponseError{
+		StatusCode: http.StatusRequestEntityTooLarge,
+		Detail: llm.ErrorDetail{
+			Message: fmt.Sprintf(
+				"The request is %d MiB, over the upstream limit of %d MiB. Compact the conversation or remove some images.",
+				size/(1024*1024), maxWireRequestBytes/(1024*1024),
+			),
+			Type: string(FailureInvalidRequest),
+			Code: "request_too_large",
+		},
+	}
+}
+
 func (e *devinExecutor) handleHTTPError(ctx context.Context, httpErr *httpclient.Error, protoLen int) *llm.ResponseError {
 	classified := ClassifyHTTP(httpErr.StatusCode, httpErr.Body, protoLen, ParseRetryAfter(httpErr.Headers))
 	if classified.TokenSuspect {
@@ -567,6 +583,9 @@ func (e *devinExecutor) DoStream(ctx context.Context, req *httpclient.Request) (
 	alreadyMoved := e.transformer.state.SystemInUser(chatReq.PolicyKey)
 	wireReq, protoLen := e.prepareWireRequest(ctx, req, chatReq, alreadyMoved)
 	opts.requestBytes = protoLen
+	if protoLen > maxWireRequestBytes {
+		return nil, requestTooLargeError(protoLen)
+	}
 
 	stream, err := e.base.DoStream(ctx, wireReq)
 	if err != nil {
@@ -678,6 +697,9 @@ func (e *devinExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpc
 
 	runOnce := func(moveSystem bool) ([]*httpclient.StreamEvent, http.Header, int, error) {
 		wireReq, protoLen := e.prepareWireRequest(ctx, req, chatReq, moveSystem)
+		if protoLen > maxWireRequestBytes {
+			return nil, nil, protoLen, requestTooLargeError(protoLen)
+		}
 		stream, err := e.base.DoStream(ctx, wireReq)
 		if err != nil {
 			var httpErr *httpclient.Error

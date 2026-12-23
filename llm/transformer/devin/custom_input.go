@@ -187,9 +187,9 @@ func decodeHex4(s string) (r rune, complete, ok bool) {
 	if len(digits) < 4 {
 		return 0, false, true
 	}
-	v, err := strconv.ParseUint(digits, 16, 32)
+	v, err := strconv.ParseUint(digits, 16, 16)
 	if err != nil {
 		return 0, false, false
 	}
-	return rune(v), true, true
+	return rune(uint16(v)), true, true
 }

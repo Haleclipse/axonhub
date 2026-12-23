@@ -111,6 +111,7 @@ func aggregateEventsWithMeta(opts streamOptions, events []*httpclient.StreamEven
 		reasoningItems     []llm.ReasoningItem
 		reasoningSignature *string
 		toolCalls          []*llm.ToolCall
+		contentParts       []llm.MessageContentPart
 		finishReason       *string
 		usage              *llm.Usage
 		model              = opts.model
@@ -137,6 +138,7 @@ func aggregateEventsWithMeta(opts streamOptions, events []*httpclient.StreamEven
 			for _, choice := range chunk.Choices {
 				if choice.Delta != nil {
 					content.WriteString(lo.FromPtr(choice.Delta.Content.Content))
+					contentParts = append(contentParts, choice.Delta.Content.MultipleContent...)
 					reasoning.WriteString(lo.FromPtr(choice.Delta.ReasoningContent))
 					if choice.Delta.ReasoningSignature != nil && reasoningSignature == nil {
 						reasoningSignature = choice.Delta.ReasoningSignature
@@ -165,6 +167,9 @@ func aggregateEventsWithMeta(opts streamOptions, events []*httpclient.StreamEven
 		Content:            llm.MessageContent{Content: lo.ToPtr(content.String())},
 		ReasoningSignature: reasoningSignature,
 		ReasoningItems:     reasoningItems,
+	}
+	if len(contentParts) > 0 {
+		msg.Content = llm.MessageContent{MultipleContent: contentParts}
 	}
 	if reasoning.Len() > 0 {
 		msg.ReasoningContent = lo.ToPtr(reasoning.String())
