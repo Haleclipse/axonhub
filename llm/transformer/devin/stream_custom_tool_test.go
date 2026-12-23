@@ -209,6 +209,30 @@ func TestStream_CustomToolTruncatedAndMalformed(t *testing.T) {
 	// Broken in the middle after some text was sent: must not look like a success.
 	_, _, err = run(`{"input":"*** Begin Patch\q oops"}`, nil)
 	require.Error(t, err)
+
+	// Broken right at the start: the raw wrapper must not be handed over as the patch.
+	_, _, err = run(`{"input":"\q oops"}`, nil)
+	require.Error(t, err)
+}
+
+func TestStream_UnnamedCallDoesNotSwallowLaterCalls(t *testing.T) {
+	routes := map[string]ToolRouteKV{
+		"apply_patch": customPatchRoutes["apply_patch"],
+		"wait":        {WireName: "wait", Name: "wait"},
+	}
+	events := []*httpclient.StreamEvent{frameEvent(t, ChatFrame{ToolCalls: []ToolCallDelta{{ID: "c0", Arguments: `{}`}}})}
+	events = append(events, customCallFrames(t, "c1", "apply_patch", wrapInput(t, samplePatch), 9)...)
+	events = append(events, customCallFrames(t, "c2", "wait", `{"ms":10}`, 4)...)
+	events = append(events, endEvent(nil))
+
+	for _, strict := range []bool{false, true} {
+		resp, _, err := aggregateEvents(streamOptions{model: "gpt-6.3-astra", strict: strict, planBilled: strict, routes: routes}, events)
+		require.NoError(t, err)
+		calls := resp.Choices[0].Message.ToolCalls
+		require.Len(t, calls, 2)
+		require.Equal(t, samplePatch, calls[0].ResponseCustomToolCall.Input)
+		require.Equal(t, `{"ms":10}`, calls[1].Function.Arguments)
+	}
 }
 
 func TestStream_CustomToolAggregationParallelAndStrictGate(t *testing.T) {

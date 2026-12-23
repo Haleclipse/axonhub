@@ -1,3 +1,9 @@
+// 职责: 验证 Codex 的 additional_tools、configuration_update 与远程压缩的请求映射和回复。
+// 关联文件:
+//   llm/transformer/devin/codex_items.go
+//   llm/transformer/devin/request.go
+//   llm/transformer/devin/stream.go
+
 package devin
 
 import (

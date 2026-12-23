@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -507,6 +508,18 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 				Type:    string(FailureProtocol),
 			},
 		}
+	}
+
+	// streamToolCalls waits at a call without a name to keep the order. A name that never came
+	// must not swallow the calls after it.
+	if slices.ContainsFunc(p.calls, func(c *liveToolCall) bool { return c.name == "" }) {
+		p.calls = slices.DeleteFunc(p.calls, func(c *liveToolCall) bool { return c.name == "" })
+		for i, c := range p.calls {
+			c.index = i // only calls that were not opened yet can move
+		}
+		out = p.streamToolCalls(out)
+		out = append(out, p.buffered...)
+		p.buffered = nil
 	}
 
 	hasValidCalls := false

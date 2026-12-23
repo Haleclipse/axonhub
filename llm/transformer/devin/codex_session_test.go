@@ -1,3 +1,9 @@
+// 职责: 用假的上游服务器走真实 HTTP 与 Connect 帧，验证一段 Codex 对话（调用工具、放回结果、压缩、继续）。
+// 关联文件:
+//   llm/transformer/devin/outbound.go
+//   llm/transformer/devin/codex_items.go
+//   llm/pipeline/pipeline.go
+
 package devin
 
 import (

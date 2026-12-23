@@ -1,3 +1,7 @@
+// 职责: 验证回放历史时推理归到所属的工具调用，以及工具调用没有结果时 developer 消息不丢。
+// 关联文件:
+//   llm/transformer/devin/request.go
+
 package devin
 
 import (

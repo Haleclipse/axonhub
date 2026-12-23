@@ -1,3 +1,8 @@
+// 职责: 验证首个内容到达前的 SSE 心跳：快速失败保留状态码、超时后提前发头、迟到的错误、客户端断开与 panic 传递。
+// 关联文件:
+//   internal/server/api/early_keepalive.go
+//   internal/server/api/chat.go
+
 package api
 
 import (

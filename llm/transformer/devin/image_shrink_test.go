@@ -1,3 +1,7 @@
+// 职责: 验证大请求的 PNG 截图转 JPEG：阈值、结果稳定、透明处变白、解不开时保持原样与缓存淘汰。
+// 关联文件:
+//   llm/transformer/devin/image_shrink.go
+
 package devin
 
 import (

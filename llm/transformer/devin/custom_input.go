@@ -96,7 +96,8 @@ func (s *customInputStream) finish(raw string, truncated bool) (rest string, ok 
 				return "", true
 			}
 		}
-		if sent != "" {
+		// pos > 0 means the wrapper was recognized, so raw is a broken wrapper and not plain text.
+		if sent != "" || s.pos > 0 {
 			return "", false
 		}
 	}
