@@ -1,6 +1,7 @@
 // 职责: 将 Connect 解码后的 JSON 事件流转换为统一 llm.Response 增量，并执行 api_provider=87 严格防回落门禁。
 // 关联文件:
 //   llm/transformer/devin/decoder.go
+//   llm/transformer/devin/custom_input.go
 //   llm/transformer/devin/aggregate.go
 //   llm/transformer/devin/errors.go
 //   llm/transformer/devin/outbound.go
@@ -10,6 +11,7 @@
 //   strict 模式下若发现 api_provider != 87 且未向客户端吐字，立即中断返回 FallbackError（503）并暂停账号；若已吐字则立即触发 onFallback 暂停账号止损，并按最终 api_provider 记账。
 //   Devin 输出 token 已包含思考 token，reasoning_tokens 保持 0。
 //   结束帧未到达或损坏必须报错，避免把截断的回复当成成功。
+//   custom tool 也必须边收边发（先发空 input 开项，再发增量）：攒到结束才发会让首字时间等于总耗时，经 Cloudflare 时容易 524。
 
 package devin
 
@@ -380,26 +382,31 @@ func (p *eventProcessor) streamToolCalls(out []*llm.Response) []*llm.Response {
 			}
 			p.hasOutput = true
 			if call.custom {
-				// Emit custom tool call once complete to keep input cleanly unwrapped.
-				continue
+				// Open the call right away with an empty input: this is the first output the
+				// client sees, and it lets the pipeline commit the attempt and send headers.
+				out = p.emitOrBuffer(out, p.customToolChunk(call, route.Name, ""))
+			} else {
+				flatName := route.Name
+				if route.Namespace != "" && !strings.HasPrefix(flatName, route.Namespace+"__") {
+					flatName = route.Namespace + "__" + flatName
+				}
+				out = p.emitOrBuffer(out, p.chunk(&llm.Message{
+					ToolCalls: []llm.ToolCall{{
+						Index: call.index,
+						ID:    callID,
+						Type:  llm.ToolTypeFunction,
+						Function: llm.FunctionCall{
+							Name:      flatName,
+							Namespace: route.Namespace,
+						},
+					}},
+				}))
 			}
-			flatName := route.Name
-			if route.Namespace != "" && !strings.HasPrefix(flatName, route.Namespace+"__") {
-				flatName = route.Namespace + "__" + flatName
-			}
-			out = p.emitOrBuffer(out, p.chunk(&llm.Message{
-				ToolCalls: []llm.ToolCall{{
-					Index: call.index,
-					ID:    callID,
-					Type:  llm.ToolTypeFunction,
-					Function: llm.FunctionCall{
-						Name:      flatName,
-						Namespace: route.Namespace,
-					},
-				}},
-			}))
 		}
 		if call.custom {
+			if fresh := call.customWrap.feed(call.args.String()); fresh != "" {
+				out = p.emitOrBuffer(out, p.customToolChunk(call, route.Name, fresh))
+			}
 			continue
 		}
 		fullArgs := call.args.String()
@@ -496,7 +503,7 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 	}
 
 	hasValidCalls := false
-	for i, c := range p.calls {
+	for _, c := range p.calls {
 		if c.name == "" {
 			continue
 		}
@@ -530,23 +537,19 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 			if route.Name == "" {
 				route = ToolRouteKV{WireName: c.name, Name: c.name, Custom: true}
 			}
-			input := unwrapCustomInput(c.args.String())
-			callID := c.id
-			if callID == "" {
-				callID = fmt.Sprintf("call_%s_%d", p.id[6:14], i)
-			}
-			out = append(out, p.chunk(&llm.Message{
-				ToolCalls: []llm.ToolCall{{
-					Index: c.index,
-					ID:    callID,
-					Type:  llm.ToolTypeResponsesCustomTool,
-					ResponseCustomToolCall: &llm.ResponseCustomToolCall{
-						CallID: callID,
-						Name:   route.Name,
-						Input:  input,
+			rest, ok := c.customWrap.finish(c.args.String(), truncated)
+			if !ok {
+				return nil, &llm.ResponseError{
+					StatusCode: http.StatusBadGateway,
+					Detail: llm.ErrorDetail{
+						Message: fmt.Sprintf("upstream returned malformed input for tool %s", c.name),
+						Type:    string(FailureProtocol),
 					},
-				}},
-			}))
+				}
+			}
+			if rest != "" {
+				out = append(out, p.customToolChunk(c, route.Name, rest))
+			}
 		}
 	}
 
@@ -646,6 +649,23 @@ func (p *eventProcessor) complete() ([]*llm.Response, error) {
 	}
 
 	return out, nil
+}
+
+// customToolChunk builds one streamed piece of a custom tool call. The first piece has an
+// empty input and opens the call; consumers append the input of every later piece.
+func (p *eventProcessor) customToolChunk(call *liveToolCall, name, input string) *llm.Response {
+	return p.chunk(&llm.Message{
+		ToolCalls: []llm.ToolCall{{
+			Index: call.index,
+			ID:    call.id,
+			Type:  llm.ToolTypeResponsesCustomTool,
+			ResponseCustomToolCall: &llm.ResponseCustomToolCall{
+				CallID: call.id,
+				Name:   name,
+				Input:  input,
+			},
+		}},
+	})
 }
 
 func (p *eventProcessor) chunk(delta *llm.Message) *llm.Response {
@@ -754,8 +774,6 @@ func takeValidUTF8(pending *[]byte, chunk []byte) string {
 	*pending = append((*pending)[:0], buf...)
 	return out.String()
 }
-
-type customInputStream struct{}
 
 func unwrapCustomInput(raw string) string {
 	trimmed := strings.TrimSpace(raw)

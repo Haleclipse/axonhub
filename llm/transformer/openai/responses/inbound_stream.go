@@ -813,11 +813,20 @@ func (s *responsesInboundStream) initToolCall(tc llm.ToolCall) error {
 		return err
 	}
 
+	// Keep an own copy with an empty input: handleCustomToolCallDelta appends the input of
+	// this same chunk right after, so sharing the pointer would double a non-empty first input.
+	var customToolCall *llm.ResponseCustomToolCall
+	if tc.ResponseCustomToolCall != nil {
+		call := *tc.ResponseCustomToolCall
+		call.Input = ""
+		customToolCall = &call
+	}
+
 	s.toolCalls[toolCallIndex] = &llm.ToolCall{
 		Index:                  toolCallIndex,
 		ID:                     tc.ID,
 		Type:                   tc.Type,
-		ResponseCustomToolCall: tc.ResponseCustomToolCall,
+		ResponseCustomToolCall: customToolCall,
 		Function: llm.FunctionCall{
 			Name:      tc.Function.Name,
 			Namespace: tc.Function.Namespace,

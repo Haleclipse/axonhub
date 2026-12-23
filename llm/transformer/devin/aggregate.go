@@ -221,7 +221,12 @@ func mergeAggregatedToolCalls(dst []*llm.ToolCall, deltas []llm.ToolCall) []*llm
 			target.Function.Arguments += d.Function.Arguments
 		}
 		if d.ResponseCustomToolCall != nil {
-			target.ResponseCustomToolCall = d.ResponseCustomToolCall
+			if target.ResponseCustomToolCall == nil {
+				call := *d.ResponseCustomToolCall
+				target.ResponseCustomToolCall = &call
+			} else {
+				target.ResponseCustomToolCall.Input += d.ResponseCustomToolCall.Input
+			}
 		}
 	}
 	return dst
