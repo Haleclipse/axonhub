@@ -32,7 +32,7 @@ server:
     max_tokens: 4096              # 1..16384 (env: AXONHUB_SERVER_SAFEGUARDS_MAX_TOKENS)
     transcript_char_budget: 24000 # UTF-8 bytes, 1..1000000 (env: AXONHUB_SERVER_SAFEGUARDS_TRANSCRIPT_CHAR_BUDGET)
   sse_keep_alive:
-    enabled: false               # Send API-compatible heartbeats while an SSE stream is idle (env: AXONHUB_SERVER_SSE_KEEP_ALIVE_ENABLED)
+    enabled: false               # Send API-compatible heartbeats while an SSE stream is idle, and before the first output once a request has waited 45s (env: AXONHUB_SERVER_SSE_KEEP_ALIVE_ENABLED)
     interval: "15s"              # Idle duration between heartbeats (env: AXONHUB_SERVER_SSE_KEEP_ALIVE_INTERVAL)
   trace:
     thread_header: "AH-Thread-Id" # Thread ID header name (env: AXONHUB_SERVER_TRACE_THREAD_HEADER)

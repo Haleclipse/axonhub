@@ -129,9 +129,28 @@ func (handlers *ChatCompletionHandlers) ChatCompletionWithRequest(c *gin.Context
 		processCtx, abortUpstream = context.WithCancel(ctx)
 		defer abortUpstream()
 	}
-	result, err := handlers.ChatCompletionOrchestrator.Process(processCtx, genericReq)
+	process := func() (orchestrator.ChatCompletionResult, error) {
+		return handlers.ChatCompletionOrchestrator.Process(processCtx, genericReq)
+	}
+	var (
+		result    orchestrator.ChatCompletionResult
+		committed bool
+	)
+	if handlers.earlyKeepAliveEnabled(genericReq) {
+		result, committed, err = handlers.processKeepingAlive(c, earlyKeepAliveDelay, process)
+	} else {
+		result, err = process()
+	}
+	if err == nil && committed && result.ChatCompletionStream == nil {
+		err = errors.New("upstream returned a non-streaming response to a streaming request")
+	}
 	if err != nil {
 		log.Error(ctx, "Error processing chat completion", log.Cause(err))
+
+		if committed {
+			handlers.writeSSEStream(c, newUpstreamErrorStream(ctx, &failedStream{err: err}, handlers.ChatCompletionOrchestrator.SystemService))
+			return
+		}
 
 		httpErr := transformOrchestratorError(ctx, err, handlers.ChatCompletionOrchestrator)
 		c.JSON(httpErr.StatusCode, json.RawMessage(httpErr.Body))
