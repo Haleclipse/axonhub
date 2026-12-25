@@ -670,7 +670,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			// Always surface WaitTurn errors unless the consumer explicitly closed the stream.
 			select {
 			case ch <- makeAmpStreamEvent(ampEventError, ampErrorPayload{Message: err.Error()}):
-			default:
+			case <-streamCtx.Done():
 			}
 			return
 		}
