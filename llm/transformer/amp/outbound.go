@@ -156,7 +156,7 @@ func (t *OutboundTransformer) TransformRequest(_ context.Context, llmReq *llm.Re
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/json")
 	headers.Set("User-Agent", t.tokens.UserAgent())
-	t.tokens.ApplyAmpHeaders(headers, true)
+	t.tokens.ApplyAmpHeaders(headers)
 
 	return &httpclient.Request{
 		Method:                  http.MethodPost,

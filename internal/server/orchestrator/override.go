@@ -863,6 +863,12 @@ func applyOverrideOperationToHeaders(
 // applyOverrideRequestHeaders creates a middleware that applies channel override headers.
 func applyOverrideRequestHeaders(outbound *PersistentOutboundTransformer) pipeline.Middleware {
 	return pipeline.OnRawRequest("override-request-headers", func(ctx context.Context, request *httpclient.Request) (*httpclient.Request, error) {
+		// Amp owns its CLI wire header allowlist; do not let channel header overrides
+		// mutate either wire requests or logged execution headers.
+		if request != nil && request.APIFormat == llm.APIFormatAmpThread.String() {
+			return request, nil
+		}
+
 		channel := outbound.GetCurrentChannel()
 		if channel == nil {
 			return request, nil

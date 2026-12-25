@@ -191,11 +191,13 @@ func TestBuildAmpChatRequest_ToolSearchAllowedWithoutExclude(t *testing.T) {
 func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 	const threadID = "T-01a2ad00-0000-7000-8000-000000000001"
 	var bootstrapHostname, bootstrapWorkDir, bootstrapDisplay string
+	var threadActorHeaders, wsHeaders http.Header
 	var fallbackTriggered atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/thread-actors":
+			threadActorHeaders = r.Header.Clone()
 			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
 				ThreadID:         threadID,
 				WSToken:          "ws_tok_test",
@@ -227,6 +229,7 @@ func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 				},
 			})
 		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			wsHeaders = r.Header.Clone()
 			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 				Subprotocols: []string{"rivet"},
 			})
@@ -365,6 +368,9 @@ func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, llm.APIFormatAmpThread.String(), httpReq.APIFormat)
+	// Pollute httpReq.Headers to verify ampExecutor isolates wire HTTP/WS headers completely.
+	httpReq.Headers.Set("User-Agent", "external-client/9.9")
+	httpReq.Headers.Set("X-External-Leak", "must-not-reach-wire")
 
 	var observedHeaders http.Header
 	httpReq.OnResponseHeaders = func(_ context.Context, hdr http.Header) {
@@ -381,6 +387,19 @@ func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 	}
 	require.NoError(t, rawStream.Err())
 	require.NoError(t, rawStream.Close())
+
+	// Verify wire HTTP & WS headers strictly follow AmpCode CLI allowlist and ignore external overrides.
+	for name, hdr := range map[string]http.Header{"thread-actors": threadActorHeaders, "websocket": wsHeaders} {
+		require.Equal(t, DefaultUserAgent(DefaultCLIVersion), hdr.Get("User-Agent"), name)
+		require.Equal(t, "CLI", hdr.Get("X-Amp-Client-Application"), name)
+		require.Equal(t, "cli", hdr.Get("X-Amp-Client-Type"), name)
+		require.Equal(t, DefaultCLIVersion, hdr.Get("X-Amp-Client-Version"), name)
+		require.NotEmpty(t, hdr.Get("X-Amp-Installation-Id"), name)
+		require.True(t, strings.HasPrefix(hdr.Get("X-Amp-Device-Fingerprint"), "v1:fp_"), name)
+		require.Empty(t, hdr.Get("X-Amp-Client-Bundle"), name)
+		require.Empty(t, hdr.Get("X-Amp-Execute-Mode"), name)
+		require.Empty(t, hdr.Get("X-External-Leak"), name)
+	}
 
 	// Verify bootstrap env defaulted to Halley-MacbookPro + dated workspace path.
 	require.Equal(t, "Halley-MacbookPro", bootstrapHostname)

@@ -710,23 +710,21 @@ func (p *TokenProvider) exchangeRefreshTokenLocked(ctx context.Context, apiURL, 
 	}
 }
 
-// ApplyAmpHeaders sets Amp CLI telemetry/version headers on outbound HTTP and WebSocket requests.
-func (p *TokenProvider) ApplyAmpHeaders(h http.Header, executeMode bool) {
+// ApplyAmpHeaders sets the exact Amp CLI telemetry/version headers matching amp.js B7t(Xv()).
+// amp.js only emits X-Amp-Client-Application, X-Amp-Client-Type, X-Amp-Client-Version,
+// X-Amp-Installation-ID, and X-Amp-Device-Fingerprint (never X-Amp-Client-Bundle or X-Amp-Execute-Mode).
+func (p *TokenProvider) ApplyAmpHeaders(h http.Header) {
 	if h == nil {
 		return
 	}
-	h.Set("X-Amp-Client-Version", p.clientVersion)
-	h.Set("X-Amp-Client-Type", "cli")
 	h.Set("X-Amp-Client-Application", "CLI")
-	h.Set("X-Amp-Client-Bundle", "cli")
+	h.Set("X-Amp-Client-Type", "cli")
+	h.Set("X-Amp-Client-Version", p.clientVersion)
 	if p.installationID != "" {
 		h.Set("X-Amp-Installation-Id", p.installationID)
 	}
 	if p.deviceFingerprint != "" {
 		h.Set("X-Amp-Device-Fingerprint", p.deviceFingerprint)
-	}
-	if executeMode {
-		h.Set("X-Amp-Execute-Mode", "true")
 	}
 }
 

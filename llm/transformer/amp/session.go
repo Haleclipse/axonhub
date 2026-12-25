@@ -234,7 +234,7 @@ func DialThreadSession(ctx context.Context, client *Client, creds *ThreadActorCr
 	}
 
 	hdr := make(http.Header)
-	client.Tokens.ApplyAmpHeaders(hdr, true)
+	client.Tokens.ApplyAmpHeaders(hdr)
 	hdr.Set("User-Agent", client.Tokens.UserAgent())
 
 	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
