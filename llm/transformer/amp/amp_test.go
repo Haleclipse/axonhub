@@ -186,18 +186,26 @@ func TestBuildAmpChatRequest_ToolSearchAllowedWithoutExclude(t *testing.T) {
 	require.Equal(t, DefaultHostname, chatReq.Environment.Hostname)
 	require.Equal(t, "/User/Runner/WorkSpace/2026-12-25", chatReq.Environment.WorkingDirectory)
 	require.Equal(t, "2026-12-25", chatReq.Environment.ProjectDisplay)
+	require.Equal(t, "openai/gpt-6-luna", normalizeAmpModelID("gpt-6-luna"))
+	require.Equal(t, "anthropic/claude-sonnet-5-5", normalizeAmpModelID("claude-sonnet-5-5"))
+	require.Equal(t, "google-vertex/gemini-4-neon", normalizeAmpModelID("gemini-4-neon"))
+	require.Equal(t, "openai/gpt-6.3-astra", normalizeAmpModelID("openai/gpt-6.3-astra"))
 }
 
 func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 	const threadID = "T-01a2ad00-0000-7000-8000-000000000001"
 	var bootstrapHostname, bootstrapWorkDir, bootstrapDisplay string
 	var threadActorHeaders, wsHeaders http.Header
+	var threadActorBody []byte
 	var fallbackTriggered atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/thread-actors":
 			threadActorHeaders = r.Header.Clone()
+			var raw json.RawMessage
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			threadActorBody = raw
 			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
 				ThreadID:         threadID,
 				WSToken:          "ws_tok_test",
@@ -387,6 +395,11 @@ func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 	}
 	require.NoError(t, rawStream.Err())
 	require.NoError(t, rawStream.Close())
+
+	// Verify POST /api/thread-actors encodes "tools":[] (never "tools":null which fails Amp Zod validation).
+	require.NotEmpty(t, threadActorBody)
+	require.NotContains(t, string(threadActorBody), `"tools":null`)
+	require.Contains(t, string(threadActorBody), `"tools":[]`)
 
 	// Verify wire HTTP & WS headers strictly follow AmpCode CLI allowlist and ignore external overrides.
 	for name, hdr := range map[string]http.Header{"thread-actors": threadActorHeaders, "websocket": wsHeaders} {

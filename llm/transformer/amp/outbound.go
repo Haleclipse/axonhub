@@ -353,12 +353,18 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		}
 	} else {
 		// Create a fresh private threadActor with custom agent-definition.
+		// Always pass a non-nil []string so JSON encodes "tools":[] (never "tools":null,
+		// which Amp's threadAgent Zod schema rejects, and never omitted, which enables built-in tools).
+		toolNames := chatReq.ToolNames
+		if toolNames == nil {
+			toolNames = []string{}
+		}
 		def := &AgentDefinition{
 			Kind:                    "agent-definition",
 			Model:                   chatReq.Model,
 			Instructions:            chatReq.SystemPrompt,
 			OmitDefaultSystemPrompt: lo.ToPtr(true),
-			Tools:                   chatReq.ToolNames,
+			Tools:                   toolNames,
 			ReasoningEffort:         chatReq.ReasoningEffort,
 		}
 		ta := &ThreadAgent{

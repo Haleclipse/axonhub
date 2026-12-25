@@ -406,6 +406,11 @@ func (c *Client) DeleteThread(ctx context.Context, threadID string) error {
 
 // CreateOrAttachThreadActor calls POST /api/thread-actors.
 func (c *Client) CreateOrAttachThreadActor(ctx context.Context, req CreateThreadActorRequest) (*ThreadActorCredentials, error) {
+	if req.ThreadAgent != nil && req.ThreadAgent.Definition != nil {
+		if ts, ok := req.ThreadAgent.Definition.Tools.([]string); ok && ts == nil {
+			req.ThreadAgent.Definition.Tools = []string{}
+		}
+	}
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
