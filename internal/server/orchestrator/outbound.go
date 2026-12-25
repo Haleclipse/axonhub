@@ -808,7 +808,7 @@ func filterResponseCustomToolMessagesForNonResponsesOutbound(
 		return nil
 	}
 
-	if !isResponsesFormat(llmRequest.APIFormat) || isResponsesFormat(outboundFormat) || outboundFormat == llm.APIFormatDevinChat || !containsResponseCustomToolMessages(llmRequest.Messages) {
+	if !isResponsesFormat(llmRequest.APIFormat) || isResponsesFormat(outboundFormat) || outboundFormat == llm.APIFormatDevinChat || outboundFormat == llm.APIFormatAmpThread || !containsResponseCustomToolMessages(llmRequest.Messages) {
 		return llmRequest
 	}
 

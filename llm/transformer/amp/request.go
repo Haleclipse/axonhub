@@ -76,7 +76,7 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 	if req == nil {
 		return nil, errors.New("amp request is nil")
 	}
-	model := strings.TrimSpace(req.Model)
+	model := normalizeAmpModelID(req.Model)
 	if model == "" {
 		return nil, errors.New("model is required for Amp channel")
 	}
@@ -152,7 +152,7 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 	// Build Amp tool definitions: deferred=false + programmaticallyCallable=false avoids
 	// code_exec/tool_search wrappers and lets caller custom tools named "tool_search" run directly.
 	var tools []ToolDefinition
-	var toolNames []string
+	toolNames := []string{}
 	var customToolNames []string
 	seenTools := make(map[string]struct{})
 	for _, t := range req.Tools {
@@ -219,7 +219,7 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 	}
 	if strings.EqualFold(toolChoiceStr, "none") {
 		tools = nil
-		toolNames = nil
+		toolNames = []string{}
 		customToolNames = nil
 	}
 
@@ -255,10 +255,40 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 
 func normalizeReasoningEffort(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent":
 		return strings.ToLower(strings.TrimSpace(raw))
 	default:
 		return ""
+	}
+}
+
+// normalizeAmpModelID ensures Amp agent-definition.model uses a valid "provider/model" identifier
+// (required by Amp's Zod schema /^(?!\/)(?!.*\/\/)\S+\/\S+$/).
+func normalizeAmpModelID(raw string) string {
+	m := strings.TrimSpace(raw)
+	if m == "" || strings.Contains(m, "/") {
+		return m
+	}
+	lower := strings.ToLower(m)
+	switch {
+	case strings.HasPrefix(lower, "claude-"):
+		return "anthropic/" + m
+	case strings.HasPrefix(lower, "gpt-"),
+		strings.HasPrefix(lower, "o1"),
+		strings.HasPrefix(lower, "o3"),
+		strings.HasPrefix(lower, "o4"),
+		strings.HasPrefix(lower, "codex"):
+		return "openai/" + m
+	case strings.HasPrefix(lower, "gemini-"):
+		return "google-vertex/" + m
+	case strings.HasPrefix(lower, "deepseek-"):
+		return "deepseek/" + m
+	case strings.HasPrefix(lower, "glm-"):
+		return "zhipuai/" + m
+	case strings.HasPrefix(lower, "grok-"):
+		return "xai/" + m
+	default:
+		return m
 	}
 }
 

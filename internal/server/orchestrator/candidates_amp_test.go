@@ -9,6 +9,7 @@ package orchestrator
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/internal/server/biz"
 	"github.com/looplj/axonhub/llm"
+	"github.com/looplj/axonhub/llm/httpclient"
+	"github.com/looplj/axonhub/llm/oauth"
 	"github.com/looplj/axonhub/llm/transformer/amp"
 )
 
@@ -69,4 +72,102 @@ func TestWithAmpPauseSelector(t *testing.T) {
 	require.Len(t, got, 2)
 	require.Same(t, unprotectedCandidate, got[0])
 	require.Same(t, otherCandidate, got[1])
+}
+
+func TestAmpOutbound_HeaderIsolationAndCustomToolPreservation(t *testing.T) {
+	ctx := context.Background()
+	tp, err := amp.NewTokenProvider(amp.TokenProviderParams{
+		BaseURL:     amp.DefaultBaseURL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test_key"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+
+	tr, err := amp.NewOutboundTransformerWithConfig(&amp.Config{
+		BaseURL:       amp.DefaultBaseURL,
+		TokenProvider: tp,
+	})
+	require.NoError(t, err)
+
+	wantUA := amp.DefaultUserAgent(amp.DefaultCLIVersion)
+
+	for _, passThrough := range []bool{false, true} {
+		ch := &biz.Channel{
+			Channel: &ent.Channel{
+				ID:   301,
+				Name: "amp-test",
+				Type: channel.TypeAmp,
+				Settings: &objects.ChannelSettings{
+					PassThroughUserAgent: lo.ToPtr(passThrough),
+					HeaderOverrideOperations: []objects.OverrideOperation{
+						{Op: objects.OverrideOpSet, Path: "User-Agent", Value: "custom-override/9.9"},
+						{Op: objects.OverrideOpSet, Path: "X-Custom-Leak", Value: "should-not-appear"},
+						{Op: objects.OverrideOpDelete, Path: "X-Amp-Client-Version"},
+					},
+				},
+			},
+			Outbound: tr,
+		}
+		outbound := &PersistentOutboundTransformer{
+			wrapped: tr,
+			state: &PersistenceState{
+				CurrentCandidate: &ChannelModelsCandidate{Channel: ch},
+				LlmRequest: &llm.Request{
+					RawRequest: &httpclient.Request{
+						Headers: http.Header{
+							"User-Agent":    []string{"codex_cli_rs/0.99.0"},
+							"X-Client-Leak": []string{"inbound-secret"},
+						},
+					},
+				},
+				Settings: &RequestSettings{UserAgentPassThrough: passThrough},
+			},
+		}
+
+		req, err := tr.TransformRequest(ctx, &llm.Request{
+			Model: "openai/gpt-6-luna",
+			Messages: []llm.Message{
+				{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hi")}},
+			},
+		})
+		require.NoError(t, err)
+
+		processed, err := applyUserAgentPassThrough(outbound).OnOutboundRawRequest(ctx, req)
+		require.NoError(t, err)
+		processed, err = applyOverrideRequestHeaders(outbound).OnOutboundRawRequest(ctx, processed)
+		require.NoError(t, err)
+
+		require.Equal(t, wantUA, processed.Headers.Get("User-Agent"), "passThroughUserAgent=%v must preserve Amp-CLI User-Agent", passThrough)
+		require.Equal(t, "CLI", processed.Headers.Get("X-Amp-Client-Application"))
+		require.Equal(t, "cli", processed.Headers.Get("X-Amp-Client-Type"))
+		require.Equal(t, amp.DefaultCLIVersion, processed.Headers.Get("X-Amp-Client-Version"))
+		require.Empty(t, processed.Headers.Get("X-Custom-Leak"), "channel header overrides must not mutate Amp requests")
+		require.Empty(t, processed.Headers.Get("X-Client-Leak"))
+		require.Empty(t, processed.Headers.Get("X-Amp-Client-Bundle"))
+		require.Empty(t, processed.Headers.Get("X-Amp-Execute-Mode"))
+	}
+
+	// Responses custom tool calls (e.g. Codex apply_patch) must survive routing to amp/thread.
+	inReq := &llm.Request{
+		APIFormat: llm.APIFormatOpenAIResponse,
+		Model:     "openai/gpt-6.3-astra",
+		Messages: []llm.Message{
+			{
+				Role: "assistant",
+				ToolCalls: []llm.ToolCall{{
+					ID:   "call_patch_1",
+					Type: llm.ToolTypeResponsesCustomTool,
+					ResponseCustomToolCall: &llm.ResponseCustomToolCall{
+						CallID: "call_patch_1",
+						Name:   "apply_patch",
+						Input:  "*** Begin Patch\n+ok\n*** End Patch",
+					},
+				}},
+			},
+		},
+	}
+	kept := filterResponseCustomToolMessagesForNonResponsesOutbound(inReq, llm.APIFormatAmpThread)
+	require.Len(t, kept.Messages, 1)
+	require.Len(t, kept.Messages[0].ToolCalls, 1)
+	require.Equal(t, "apply_patch", kept.Messages[0].ToolCalls[0].ResponseCustomToolCall.Name)
 }

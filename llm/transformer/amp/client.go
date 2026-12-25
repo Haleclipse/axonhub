@@ -180,7 +180,7 @@ type ModelProviderKey struct {
 	Priority int    `json:"priority"`
 }
 
-func (c *Client) doAuthedJSON(ctx context.Context, method, fullURL string, bodyBytes []byte, extraHeaders map[string]string, executeMode bool) (int, []byte, error) {
+func (c *Client) doAuthedJSON(ctx context.Context, method, fullURL string, bodyBytes []byte, extraHeaders map[string]string) (int, []byte, error) {
 	sendOnce := func(tok string) (int, []byte, error) {
 		var bodyReader io.Reader
 		useGzip := false
@@ -213,7 +213,7 @@ func (c *Client) doAuthedJSON(ctx context.Context, method, fullURL string, bodyB
 				req.Header.Set("Content-Encoding", "gzip")
 			}
 		}
-		c.Tokens.ApplyAmpHeaders(req.Header, executeMode)
+		c.Tokens.ApplyAmpHeaders(req.Header)
 		for k, v := range extraHeaders {
 			req.Header.Set(k, v)
 		}
@@ -260,7 +260,7 @@ func (c *Client) CallInternal(ctx context.Context, method string, params any) (j
 		return nil, err
 	}
 	u := c.Tokens.BaseURL() + "/api/internal?" + url.QueryEscape(method)
-	status, body, err := c.doAuthedJSON(ctx, http.MethodPost, u, payload, nil, false)
+	status, body, err := c.doAuthedJSON(ctx, http.MethodPost, u, payload, nil)
 	if err != nil {
 		return nil, fmt.Errorf("amp internal %s: %w", method, err)
 	}
@@ -406,12 +406,17 @@ func (c *Client) DeleteThread(ctx context.Context, threadID string) error {
 
 // CreateOrAttachThreadActor calls POST /api/thread-actors.
 func (c *Client) CreateOrAttachThreadActor(ctx context.Context, req CreateThreadActorRequest) (*ThreadActorCredentials, error) {
+	if req.ThreadAgent != nil && req.ThreadAgent.Definition != nil {
+		if ts, ok := req.ThreadAgent.Definition.Tools.([]string); ok && ts == nil {
+			req.ThreadAgent.Definition.Tools = []string{}
+		}
+	}
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
 	u := c.Tokens.BaseURL() + "/api/thread-actors"
-	status, body, err := c.doAuthedJSON(ctx, http.MethodPost, u, payload, nil, true)
+	status, body, err := c.doAuthedJSON(ctx, http.MethodPost, u, payload, nil)
 	if err != nil {
 		return nil, fmt.Errorf("POST /api/thread-actors: %w", err)
 	}
@@ -466,7 +471,7 @@ func (c *Client) ThreadActorFetch(ctx context.Context, threadID, method, actorPa
 		}
 	}
 	u := c.ThreadActorGatewayRequestURL(threadID, actorPath)
-	return c.doAuthedJSON(ctx, method, u, bodyBytes, extra, true)
+	return c.doAuthedJSON(ctx, method, u, bodyBytes, extra)
 }
 
 // ImportThreadMessages calls POST /actors/gateway/threadActor/request/import on a brand-new threadActor.
