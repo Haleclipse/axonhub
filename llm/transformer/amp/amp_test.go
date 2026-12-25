@@ -1368,16 +1368,13 @@ func TestTokenProvider_AmpCLIRefreshParity(t *testing.T) {
 }
 
 func TestThreadSession_ProactiveReauthorize(t *testing.T) {
-	origBase := wsReauthBaseInterval
-	origJitter := wsReauthJitter
-	origRetry := wsReauthRetryDelay
-	wsReauthBaseInterval = 40 * time.Millisecond
-	wsReauthJitter = 0
-	wsReauthRetryDelay = 10 * time.Millisecond
+	origBase := wsReauthBaseIntervalNs.Swap(int64(40 * time.Millisecond))
+	origJitter := wsReauthJitterNs.Swap(0)
+	origRetry := wsReauthRetryDelayNs.Swap(int64(10 * time.Millisecond))
 	t.Cleanup(func() {
-		wsReauthBaseInterval = origBase
-		wsReauthJitter = origJitter
-		wsReauthRetryDelay = origRetry
+		wsReauthBaseIntervalNs.Store(origBase)
+		wsReauthJitterNs.Store(origJitter)
+		wsReauthRetryDelayNs.Store(origRetry)
 	})
 
 	const threadID = "T-01a2ad00-0000-7000-8000-000000000010"

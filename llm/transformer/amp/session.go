@@ -41,10 +41,16 @@ const base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 var (
 	// Amp wsToken TTL is 300s (EKe = 300 in Amp CLI). Reauthorize proactively before expiry
 	// (matching Amp CLI vft: 300s - 30s - rand(0..15s) = 255s..270s).
-	wsReauthBaseInterval = 255 * time.Second
-	wsReauthJitter       = 15 * time.Second
-	wsReauthRetryDelay   = 15 * time.Second
+	wsReauthBaseIntervalNs atomic.Int64
+	wsReauthJitterNs       atomic.Int64
+	wsReauthRetryDelayNs   atomic.Int64
 )
+
+func init() {
+	wsReauthBaseIntervalNs.Store(int64(255 * time.Second))
+	wsReauthJitterNs.Store(int64(15 * time.Second))
+	wsReauthRetryDelayNs.Store(int64(15 * time.Second))
+}
 
 // NewMessageID generates an Amp protocol message ID matching ^M-[0-9A-Za-z]{22}$.
 func NewMessageID() string {
@@ -342,11 +348,11 @@ func (s *ThreadSession) pingLoop() {
 }
 
 func nextWSReauthDelay() time.Duration {
-	base := wsReauthBaseInterval
+	base := time.Duration(wsReauthBaseIntervalNs.Load())
 	if base <= 0 {
 		return 0
 	}
-	jitter := wsReauthJitter
+	jitter := time.Duration(wsReauthJitterNs.Load())
 	if jitter <= 0 {
 		return base
 	}
@@ -400,8 +406,9 @@ func (s *ThreadSession) reauthLoop() {
 					"attempt", consecutiveFailures,
 					"error", err,
 				)
-				if consecutiveFailures <= 2 && wsReauthRetryDelay > 0 {
-					timer.Reset(wsReauthRetryDelay)
+				retryDelay := time.Duration(wsReauthRetryDelayNs.Load())
+				if consecutiveFailures <= 2 && retryDelay > 0 {
+					timer.Reset(retryDelay)
 					continue
 				}
 				consecutiveFailures = 0
