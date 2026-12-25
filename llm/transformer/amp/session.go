@@ -5,6 +5,7 @@
 //   llm/transformer/amp/client.go
 //   llm/transformer/amp/pool.go
 //   llm/transformer/amp/outbound.go
+//   llm/transformer/amp/turn_tools.go
 // 遵循的 Rules:
 //   .agents/rules/go-general.md
 // 注意事项:
@@ -108,20 +109,24 @@ type Usage struct {
 
 // ContentBlock represents one block inside an Amp delta or assistant message.
 type ContentBlock struct {
-	Type                  string          `json:"type"`
-	BlockState            string          `json:"blockState,omitempty"`
-	Text                  string          `json:"text,omitempty"`
-	Hidden                bool            `json:"hidden,omitempty"`
-	Thinking              string          `json:"thinking,omitempty"`
-	Signature             string          `json:"signature,omitempty"`
-	Data                  string          `json:"data,omitempty"` // redacted_thinking
-	ID                    string          `json:"id,omitempty"`   // tool_use
-	Name                  string          `json:"name,omitempty"` // tool_use
-	Complete              *bool           `json:"complete,omitempty"`
-	Input                 json.RawMessage `json:"input,omitempty"`
-	InputPartialJSON      *struct{ JSON string `json:"json"` } `json:"inputPartialJSON,omitempty"`
-	InputPartialJSONDelta *struct{ JSON string `json:"json"` } `json:"inputPartialJSONDelta,omitempty"`
-	Metadata              json.RawMessage `json:"metadata,omitempty"`
+	Type             string          `json:"type"`
+	BlockState       string          `json:"blockState,omitempty"`
+	Text             string          `json:"text,omitempty"`
+	Hidden           bool            `json:"hidden,omitempty"`
+	Thinking         string          `json:"thinking,omitempty"`
+	Signature        string          `json:"signature,omitempty"`
+	Data             string          `json:"data,omitempty"` // redacted_thinking
+	ID               string          `json:"id,omitempty"`   // tool_use
+	Name             string          `json:"name,omitempty"` // tool_use
+	Complete         *bool           `json:"complete,omitempty"`
+	Input            json.RawMessage `json:"input,omitempty"`
+	InputPartialJSON *struct {
+		JSON string `json:"json"`
+	} `json:"inputPartialJSON,omitempty"`
+	InputPartialJSONDelta *struct {
+		JSON string `json:"json"`
+	} `json:"inputPartialJSONDelta,omitempty"`
+	Metadata json.RawMessage `json:"metadata,omitempty"`
 }
 
 // DeltaEvent models Amp's real streaming "delta" notification.
@@ -752,29 +757,40 @@ func (s *ThreadSession) Reauthorize(ctx context.Context, wsToken string) error {
 }
 
 // DrainStaleEvents consumes any buffered server events sitting in eventsCh prior to dispatching a
-// new turn on a reused or re-attached session, acknowledging stale tool leases in ackToolIDs.
-func (s *ThreadSession) DrainStaleEvents(ctx context.Context, ackToolIDs map[string]struct{}) {
+// new turn. Don't submit results for a lease revoked while the thread was pooled.
+func (s *ThreadSession) DrainStaleEvents(ctx context.Context, ackToolIDs map[string]struct{}) error {
 	if s == nil {
-		return
+		return nil
 	}
 	for {
 		select {
 		case ev, ok := <-s.eventsCh:
 			if !ok {
-				return
+				return nil
 			}
-			if ev.Type == "tool_lease" && len(ackToolIDs) > 0 {
+			if len(ackToolIDs) == 0 {
+				continue
+			}
+			switch ev.Type {
+			case "executor_tool_lease_revoked":
+				var rev leaseRevocation
+				if json.Unmarshal(ev.Raw, &rev) == nil {
+					if _, match := ackToolIDs[rev.ToolCallID]; match {
+						return rev.err()
+					}
+				}
+			case "tool_lease":
 				var tl ToolLeaseEvent
-				if json.Unmarshal(ev.Raw, &tl) == nil && tl.ToolCallID != "" {
+				if json.Unmarshal(ev.Raw, &tl) == nil {
 					if _, match := ackToolIDs[tl.ToolCallID]; match {
-						ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-						_ = s.AckToolLease(ackCtx, tl.ToolCallID)
-						cancel()
+						if err := s.AckToolLease(ctx, tl.ToolCallID); err != nil {
+							return err
+						}
 					}
 				}
 			}
 		default:
-			return
+			return nil
 		}
 	}
 }
@@ -816,10 +832,15 @@ func (s *ThreadSession) AppendUserMessage(ctx context.Context, content []map[str
 
 // AckToolLease synchronously acknowledges a tool_lease to the threadActor.
 func (s *ThreadSession) AckToolLease(ctx context.Context, toolCallID string) error {
-	_, err := s.Request(ctx, "executor_tool_lease_ack", map[string]any{
+	ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.Request(ackCtx, "executor_tool_lease_ack", map[string]any{
 		"toolCallId": toolCallID,
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("amp acknowledge tool lease %q: %w", toolCallID, err)
+	}
+	return nil
 }
 
 // SendToolResult sends an executor_tool_result back to a paused tool-calling threadActor.
@@ -884,99 +905,80 @@ type TurnResult struct {
 // WaitTurn consumes threadActor events until a single turn finishes (idle / tool_lease / error / cancel).
 func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*TurnResult, error) {
 	type blockState struct {
-		typ         string
-		text        string
-		thinking    string
-		signature   string
-		toolID      string
-		toolName    string
-		argsJSON    string
-		toolIndex   int
-		argsEmitted bool
+		typ       string
+		text      string
+		thinking  string
+		signature string
+		toolID    string
+		toolName  string
 	}
 
 	blocks := make(map[int]*blockState)
-	toolBlockByID := make(map[string]*blockState)
-	emittedToolIDs := make(map[string]bool)
-	nextToolIdx := 0
+	var tools turnTools
 
-	var (
-		res             TurnResult
-		gotFinalMsg     bool
-		gotToolUse      bool
-		expectedToolIDs = make(map[string]struct{})
-		leasedToolIDs   = make(map[string]struct{})
-		leaseWaitTimer  *time.Timer
-		leaseWaitCh     <-chan time.Time
-	)
-
-	stopLeaseTimer := func() {
-		if leaseWaitTimer != nil {
-			leaseWaitTimer.Stop()
-			leaseWaitTimer = nil
-			leaseWaitCh = nil
-		}
+	var res TurnResult
+	var gotFinalMsg, gotToolUse, sentText, sentThinking bool
+	var wait turnWait
+	defer wait.stop()
+	var ignored map[string]struct{}
+	if cb != nil {
+		ignored = cb.IgnoreToolIDs
 	}
-	defer stopLeaseTimer()
 
-	emitToolArgsOnce := func(idx int, id, name, args string) {
-		if id != "" && emittedToolIDs[id] {
-			return
+	// A lease can precede the first assistant event. It cannot select the
+	// message for this turn, nor supply arguments for a different message.
+	matchesMessage := func(id string) bool {
+		if id == "" {
+			return true
 		}
-		if args == "" {
-			args = "{}"
+		if res.MessageID != "" {
+			return res.MessageID == id
 		}
-		if id != "" {
-			emittedToolIDs[id] = true
-			if b, ok := toolBlockByID[id]; ok {
-				b.argsEmitted = true
-				b.argsJSON = args
-				if idx < 0 {
-					idx = b.toolIndex
+		res.MessageID = id
+		for toolID, lease := range tools.leases {
+			if lease.MessageID != "" && lease.MessageID != id {
+				delete(tools.leases, toolID)
+			}
+		}
+		if len(tools.leases) == 0 && !gotToolUse {
+			wait.stop()
+		}
+		return true
+	}
+
+	hasTools := func() bool { return gotToolUse || (!gotFinalMsg && len(tools.leases) > 0) }
+	finish := func() (*TurnResult, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if hasTools() {
+			if res.StopReason == "cancelled" || res.StopReason == "length" {
+				return nil, fmt.Errorf("amp tool turn interrupted: %s", res.StopReason)
+			}
+			if !gotFinalMsg {
+				for id := range tools.leases {
+					if _, ok := tools.byID[id]; !ok {
+						return nil, fmt.Errorf("amp lease %q ended without a complete tool identity", id)
+					}
+				}
+				for _, block := range blocks {
+					if block.typ == "tool_use" && block.toolID == "" {
+						return nil, errors.New("amp tool block ended without an ID")
+					}
 				}
 			}
+			calls, err := tools.commit(ctx, cb)
+			if err != nil {
+				return nil, err
+			}
+			for _, call := range calls {
+				if lease, ok := tools.leases[call.ID]; ok {
+					res.Leases = append(res.Leases, lease)
+				}
+			}
+			res.ToolCalls = calls
+			res.StopReason = "tool_calls"
 		}
-		if idx < 0 {
-			idx = nextToolIdx
-			nextToolIdx++
-		}
-		if cb != nil && cb.OnToolCallDelta != nil {
-			cb.OnToolCallDelta(idx, id, name, args)
-		}
-	}
-
-	flushUnemittedToolArgs := func() {
-		maxIdx := -1
-		for idx := range blocks {
-			if idx > maxIdx {
-				maxIdx = idx
-			}
-		}
-		for i := 0; i <= maxIdx; i++ {
-			b, ok := blocks[i]
-			if !ok || b.typ != "tool_use" || b.argsEmitted {
-				continue
-			}
-			if b.toolIndex < 0 {
-				b.toolIndex = nextToolIdx
-				nextToolIdx++
-			}
-			args := b.argsJSON
-			if args == "" {
-				args = "{}"
-			}
-			b.argsEmitted = true
-			if b.toolID != "" {
-				emittedToolIDs[b.toolID] = true
-			}
-			if cb != nil && cb.OnToolCallDelta != nil {
-				cb.OnToolCallDelta(b.toolIndex, b.toolID, b.toolName, args)
-			}
-		}
-	}
-
-	buildResultFromBlocks := func() {
-		flushUnemittedToolArgs()
 		maxIdx := -1
 		for idx := range blocks {
 			if idx > maxIdx {
@@ -984,7 +986,6 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 			}
 		}
 		var textBuf, thinkBuf strings.Builder
-		var calls []ToolCallResult
 		for i := 0; i <= maxIdx; i++ {
 			b, ok := blocks[i]
 			if !ok {
@@ -998,16 +999,6 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if b.signature != "" && res.Signature == "" {
 					res.Signature = b.signature
 				}
-			case "tool_use":
-				args := b.argsJSON
-				if args == "" {
-					args = "{}"
-				}
-				calls = append(calls, ToolCallResult{
-					ID:   b.toolID,
-					Name: b.toolName,
-					Args: args,
-				})
 			}
 		}
 		if res.Text == "" && textBuf.Len() > 0 {
@@ -1016,24 +1007,16 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 		if res.Thinking == "" && thinkBuf.Len() > 0 {
 			res.Thinking = thinkBuf.String()
 		}
-		if len(res.ToolCalls) == 0 && len(calls) > 0 {
-			res.ToolCalls = calls
+		if res.StopReason == "" {
+			res.StopReason = "stop"
 		}
-	}
-
-	allLeasesReceived := func() bool {
-		if len(expectedToolIDs) == 0 {
-			return len(leasedToolIDs) > 0
-		}
-		for id := range expectedToolIDs {
-			if _, ok := leasedToolIDs[id]; !ok {
-				return false
-			}
-		}
-		return true
+		return &res, nil
 	}
 
 	for {
+		if wait.draining && wait.remaining == 0 {
+			return finish()
+		}
 		select {
 		case <-ctx.Done():
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1041,21 +1024,21 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 			cancel()
 			return nil, ctx.Err()
 
-		case <-leaseWaitCh:
-			buildResultFromBlocks()
-			if res.StopReason == "" {
-				res.StopReason = "tool_calls"
-			}
-			return &res, nil
+		case <-wait.deadline:
+			wait.drain(s.eventsCh)
 
 		case ev, ok := <-s.eventsCh:
+			if wait.draining {
+				wait.remaining--
+			}
 			if !ok {
-				buildResultFromBlocks()
-				if gotFinalMsg || res.Text != "" || len(res.ToolCalls) > 0 {
-					if res.StopReason == "" {
-						res.StopReason = "stop"
+				// A closed socket is not a terminal tool event. In particular it
+				// must not turn an unfinished call into a successful tool turn.
+				if !hasTools() {
+					result, err := finish()
+					if err != nil || gotFinalMsg || result.Text != "" {
+						return result, err
 					}
-					return &res, nil
 				}
 				if s.closeErr != nil {
 					return nil, fmt.Errorf("amp thread session closed: %w", s.closeErr)
@@ -1069,11 +1052,18 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if err := json.Unmarshal(ev.Raw, &d); err != nil {
 					continue
 				}
-				if d.ParentToolCallID != "" {
+				if d.ParentToolCallID != "" || (d.Role != "" && d.Role != "assistant") || replayedTools(d.Blocks, ignored) || !matchesMessage(d.MessageID) {
 					continue
 				}
-				if d.MessageID != "" {
-					res.MessageID = d.MessageID
+				if d.State == "error" && hasTools() {
+					return nil, errors.New("amp tool generation failed")
+				}
+				if d.State == "aborted" || d.State == "cancelled" {
+					res.StopReason = "cancelled"
+					return finish()
+				}
+				if gotFinalMsg {
+					continue
 				}
 				if d.Usage != nil {
 					res.Usage = d.Usage
@@ -1083,10 +1073,13 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					mode = "append"
 				}
 				for offset, blk := range d.Blocks {
+					if _, skip := ignored[blk.ID]; skip && blk.Type == "tool_use" {
+						continue
+					}
 					idx := d.BlockIndex + offset
 					cur, exists := blocks[idx]
 					if !exists {
-						cur = &blockState{typ: blk.Type, toolIndex: -1}
+						cur = &blockState{typ: blk.Type}
 						blocks[idx] = cur
 					}
 					switch blk.Type {
@@ -1108,6 +1101,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 							cur.text += blk.Text
 						}
 						if delta != "" && cb != nil && cb.OnTextDelta != nil {
+							sentText = true
 							cb.OnTextDelta(delta)
 						}
 
@@ -1134,6 +1128,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 							}
 						}
 						if delta != "" && cb != nil && cb.OnThinkingDelta != nil {
+							sentThinking = true
 							cb.OnThinkingDelta(delta)
 						}
 
@@ -1142,49 +1137,24 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 						gotToolUse = true
 						if blk.ID != "" {
 							cur.toolID = blk.ID
-							expectedToolIDs[blk.ID] = struct{}{}
-							toolBlockByID[blk.ID] = cur
 						}
 						if blk.Name != "" {
 							cur.toolName = blk.Name
 						}
-						if cur.toolIndex < 0 && cur.toolID != "" && cur.toolName != "" {
-							cur.toolIndex = nextToolIdx
-							nextToolIdx++
-							// Emit opening call identity immediately; withhold arguments until
-							// Amp delivers the authoritative complete JSON input so truncated
-							// inputPartialJSONDelta chunks can never corrupt downstream JSON.
-							if cb != nil && cb.OnToolCallDelta != nil {
-								cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, "")
-							}
-						}
-						if blk.InputPartialJSONDelta != nil && blk.InputPartialJSONDelta.JSON != "" {
-							cur.argsJSON += blk.InputPartialJSONDelta.JSON
-						} else if blk.InputPartialJSON != nil && blk.InputPartialJSON.JSON != "" {
-							cur.argsJSON = blk.InputPartialJSON.JSON
-						}
+						var input json.RawMessage
 						if blk.Complete != nil && *blk.Complete {
-							full := cur.argsJSON
-							if len(blk.Input) > 0 && string(blk.Input) != "null" {
-								full = string(blk.Input)
-							}
-							if full == "" {
-								full = "{}"
-							}
-							cur.argsJSON = full
-							if !cur.argsEmitted {
-								emitToolArgsOnce(cur.toolIndex, cur.toolID, cur.toolName, full)
-							}
+							input = blk.Input
 						}
+						tools.observe(cur.toolID, cur.toolName, input)
 					}
 				}
 				if d.State == "tool_use" {
 					gotToolUse = true
 				}
-				if d.State == "aborted" {
-					res.StopReason = "cancelled"
-					buildResultFromBlocks()
-					return &res, nil
+				if hasTools() && (d.State == "tool_use" || d.State == "complete") {
+					wait.start(leaseWait)
+				} else if len(tools.leases) > 0 && (len(d.Blocks) > 0 || d.State == "generating") {
+					wait.start(generationSilence)
 				}
 
 			case "message_added", "message_updated":
@@ -1192,35 +1162,38 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if err := json.Unmarshal(ev.Raw, &me); err != nil {
 					continue
 				}
-				if me.ParentToolUseID != "" || me.Message.Role != "assistant" {
+				if me.ParentToolUseID != "" || me.Message.ParentToolUseID != "" || me.Message.Role != "assistant" {
 					continue
 				}
-				// Guard against replayed historical assistant tool_use messages after a reconnect/resume.
-				if cb != nil && len(cb.IgnoreToolIDs) > 0 {
-					msgToolCount := 0
-					ignoredCount := 0
-					for _, b := range me.Message.Content {
-						if b.Type == "tool_use" && b.ID != "" {
-							msgToolCount++
-							if _, ignore := cb.IgnoreToolIDs[b.ID]; ignore {
-								ignoredCount++
-							}
-						}
-					}
-					if msgToolCount > 0 && ignoredCount == msgToolCount {
-						continue
-					}
+				state := me.Message.State
+				if state == nil || replayedTools(me.Message.Content, ignored) || !matchesMessage(me.Message.MessageID) {
+					continue
 				}
+				if state.Type == "cancelled" || state.Type == "aborted" {
+					res.StopReason = "cancelled"
+					return finish()
+				}
+				if state.Type != "complete" && state.Type != "tool_use" && state.StopReason != "tool_use" {
+					if !gotFinalMsg && len(tools.leases) > 0 && (state.Type == "generating" || state.Type == "streaming") {
+						wait.start(generationSilence)
+					}
+					continue
+				}
+				if err := tools.snapshot(me.Message.Content, ignored); err != nil {
+					return nil, err
+				}
+				firstFinal := !gotFinalMsg
 				gotFinalMsg = true
-				if me.Message.MessageID != "" {
-					res.MessageID = me.Message.MessageID
+				gotToolUse = len(tools.calls) > 0
+				if !gotToolUse && (state.Type == "tool_use" || state.StopReason == "tool_use") {
+					return nil, errors.New("amp tool turn ended without a tool identity")
 				}
+				res.StopReason = "stop"
 				if me.Message.Usage != nil {
 					res.Usage = me.Message.Usage
 				}
 
 				var textBuf, thinkBuf strings.Builder
-				var calls []ToolCallResult
 				for _, b := range me.Message.Content {
 					switch b.Type {
 					case "text":
@@ -1232,77 +1205,31 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 						if b.Signature != "" {
 							res.Signature = b.Signature
 						}
-					case "tool_use":
-						gotToolUse = true
-						argsStr := "{}"
-						if len(b.Input) > 0 && string(b.Input) != "null" {
-							argsStr = string(b.Input)
-						}
-						if b.ID != "" {
-							expectedToolIDs[b.ID] = struct{}{}
-						}
-						calls = append(calls, ToolCallResult{
-							ID:   b.ID,
-							Name: b.Name,
-							Args: argsStr,
-						})
 					}
 				}
 				if textBuf.Len() > 0 {
-					if res.Text == "" && len(blocks) == 0 && cb != nil && cb.OnTextDelta != nil {
+					if res.Text == "" && !sentText && cb != nil && cb.OnTextDelta != nil {
 						cb.OnTextDelta(textBuf.String())
 					}
 					res.Text = textBuf.String()
 				}
 				if thinkBuf.Len() > 0 {
-					if res.Thinking == "" && len(blocks) == 0 && cb != nil && cb.OnThinkingDelta != nil {
+					if res.Thinking == "" && !sentThinking && cb != nil && cb.OnThinkingDelta != nil {
 						cb.OnThinkingDelta(thinkBuf.String())
 					}
 					res.Thinking = thinkBuf.String()
 				}
-				if len(calls) > 0 {
-					gotToolUse = true
-					res.ToolCalls = calls
-					for _, c := range calls {
-						toolIdx := -1
-						if b, ok := toolBlockByID[c.ID]; ok {
-							toolIdx = b.toolIndex
-						}
-						emitToolArgsOnce(toolIdx, c.ID, c.Name, c.Args)
-					}
+				if state.StopReason == "max_tokens" {
+					res.StopReason = "length"
+					return finish()
 				}
-
-				if me.Message.State != nil && me.Message.State.StopReason != "" {
-					switch me.Message.State.StopReason {
-					case "tool_use":
-						res.StopReason = "tool_calls"
-					case "max_tokens":
-						res.StopReason = "length"
-					default:
-						res.StopReason = "stop"
-					}
+				if !gotToolUse {
+					return finish()
 				}
-
-				if gotToolUse || len(calls) > 0 {
-					res.StopReason = "tool_calls"
-					if allLeasesReceived() {
-						buildResultFromBlocks()
-						return &res, nil
-					}
-					if leaseWaitTimer == nil {
-						leaseWaitTimer = time.NewTimer(1500 * time.Millisecond)
-						leaseWaitCh = leaseWaitTimer.C
-					}
-				} else if me.Message.State != nil && me.Message.State.Type == "complete" {
-					buildResultFromBlocks()
-					if res.StopReason == "" {
-						res.StopReason = "stop"
-					}
-					return &res, nil
-				} else if me.Message.State != nil && me.Message.State.Type == "cancelled" {
-					buildResultFromBlocks()
-					res.StopReason = "cancelled"
-					return &res, nil
+				if tools.ready() {
+					wait.drain(s.eventsCh)
+				} else if firstFinal {
+					wait.start(leaseWait)
 				}
 
 			case "tool_lease":
@@ -1310,50 +1237,55 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if err := json.Unmarshal(ev.Raw, &tl); err != nil {
 					continue
 				}
-				if tl.ParentToolCallID != "" {
+				if tl.ParentToolCallID != "" || tl.ToolCallID == "" {
 					continue
 				}
 				// Ignore stale replayed tool_lease for tool calls we already submitted results for.
-				if cb != nil && len(cb.IgnoreToolIDs) > 0 {
-					if _, ignore := cb.IgnoreToolIDs[tl.ToolCallID]; ignore {
-						ackCtx, ackCancel := context.WithTimeout(ctx, 5*time.Second)
-						_ = s.AckToolLease(ackCtx, tl.ToolCallID)
-						ackCancel()
-						continue
+				if _, ignore := ignored[tl.ToolCallID]; ignore {
+					if err := s.AckToolLease(ctx, tl.ToolCallID); err != nil {
+						slog.Warn("amp replayed lease acknowledgement failed", "error", err)
 					}
+					continue
 				}
-				res.Leases = append(res.Leases, tl)
-				leasedToolIDs[tl.ToolCallID] = struct{}{}
-				gotToolUse = true
+				if tl.MessageID != "" && res.MessageID != "" && tl.MessageID != res.MessageID {
+					continue
+				}
+				if _, present := tools.byID[tl.ToolCallID]; gotFinalMsg && !present {
+					continue
+				}
+				// Re-ack duplicates, but never use an unacknowledged lease as input.
+				if err := s.AckToolLease(ctx, tl.ToolCallID); err != nil {
+					return nil, err
+				}
+				tools.lease(tl)
+				if gotFinalMsg && tools.ready() {
+					wait.drain(s.eventsCh)
+				} else if !gotFinalMsg && wait.deadline == nil && !wait.draining {
+					wait.start(generationSilence)
+				}
 
-				// Acknowledge synchronously before yielding tool_calls to avoid racing with SendToolResult.
-				ackCtx, ackCancel := context.WithTimeout(ctx, 5*time.Second)
-				_ = s.AckToolLease(ackCtx, tl.ToolCallID)
-				ackCancel()
-
-				if gotFinalMsg && allLeasesReceived() {
-					buildResultFromBlocks()
-					res.StopReason = "tool_calls"
-					return &res, nil
+			case "executor_tool_lease_revoked":
+				var rev leaseRevocation
+				if json.Unmarshal(ev.Raw, &rev) != nil || rev.ToolCallID == "" {
+					continue
 				}
-				if leaseWaitTimer == nil {
-					leaseWaitTimer = time.NewTimer(1500 * time.Millisecond)
-					leaseWaitCh = leaseWaitTimer.C
+				_, called := tools.byID[rev.ToolCallID]
+				_, leased := tools.leases[rev.ToolCallID]
+				if called || (leased && !gotFinalMsg) {
+					return nil, rev.err()
 				}
+				delete(tools.leases, rev.ToolCallID)
 
 			case "agent_state":
 				var as AgentStateEvent
 				if err := json.Unmarshal(ev.Raw, &as); err != nil {
 					continue
 				}
-				if as.State == "idle" && (gotFinalMsg || res.Text != "" || len(res.ToolCalls) > 0) {
-					buildResultFromBlocks()
-					if len(res.ToolCalls) > 0 {
-						res.StopReason = "tool_calls"
-					} else if res.StopReason == "" {
-						res.StopReason = "stop"
-					}
-					return &res, nil
+				if as.MessageID != "" && res.MessageID != "" && as.MessageID != res.MessageID {
+					continue
+				}
+				if as.State == "idle" && (gotFinalMsg || hasTools()) {
+					wait.drain(s.eventsCh)
 				}
 
 			case "error_set":
@@ -1378,8 +1310,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 
 			case "cancelled":
 				res.StopReason = "cancelled"
-				buildResultFromBlocks()
-				return &res, nil
+				return finish()
 			}
 		}
 	}
