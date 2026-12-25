@@ -48,6 +48,7 @@ import {
 import { AtlasCloudIcon } from '../components/atlas-cloud-icon';
 import { CommandCodeIcon } from '../components/commandcode-icon';
 import { DevinIcon } from '../components/devin-icon';
+import { AmpIcon } from '../components/amp-icon';
 import { EvolinkIcon } from '../components/evolink-icon';
 import { FennoIcon } from '../components/fenno-icon';
 import { TypeSafeIcon } from '../components/typesafe-icon';
@@ -360,6 +361,12 @@ export const PROVIDER_CONFIGS: Record<string, ProviderConfig> = {
     icon: DevinIcon,
     color: 'bg-emerald-100 text-emerald-800 border-emerald-200',
     channelTypes: ['devin'],
+  },
+  amp: {
+    provider: 'amp',
+    icon: AmpIcon,
+    color: 'bg-orange-100 text-orange-800 border-orange-200',
+    channelTypes: ['amp'],
   },
 };
 

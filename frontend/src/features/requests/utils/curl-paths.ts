@@ -25,6 +25,7 @@ const API_FORMAT_PATHS: Record<string, string> = {
   'jina/embeddings': '/jina/v1/embeddings',
   'typesafe/systemone': '/v1/systemone',
   'devin/chat': '/exa.api_server_pb.ApiServerService/GetChatMessage',
+  'amp/thread': '/api/thread-actors',
 };
 
 export function getApiPath(apiFormat?: string, body?: unknown, channelType?: string): string {

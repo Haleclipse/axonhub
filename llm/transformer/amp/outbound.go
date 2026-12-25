@@ -1,0 +1,729 @@
+// 职责: 实现 Amp 渠道的 OutboundTransformer 与自定义执行器（threadActor 会话创建/池化复用/历史导入、流式执行、合成诊断头与费用/上下文回填）。
+// 关联文件:
+//   llm/transformer/amp/auth.go
+//   llm/transformer/amp/client.go
+//   llm/transformer/amp/session.go
+//   llm/transformer/amp/pool.go
+//   llm/transformer/amp/request.go
+//   llm/transformer/amp/stream.go
+//   llm/transformer/amp/aggregate.go
+// 遵循的 Rules:
+//   .agents/rules/go-general.md
+// 注意事项:
+//   TransformRequest 将可读的 JSON ampChatRequest 写入 Body 与 JSONBody 以确保执行记录可读；
+//   真正发往上游由 ampExecutor 走 RivetKit threadActor WebSocket。
+//   合成 X-Amp-* 响应头通过 req.OnResponseHeaders 写入，线程建立时即先写一次，确保失败记录也能拿到 Thread URL。
+//   threadDisplayCostInfo 与 context-analysis 仅在首轮/本轮推理结束后短超时拉取，绝不阻塞下游流式增量。
+
+package amp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/samber/lo"
+
+	"github.com/looplj/axonhub/llm"
+	"github.com/looplj/axonhub/llm/httpclient"
+	"github.com/looplj/axonhub/llm/pipeline"
+	"github.com/looplj/axonhub/llm/streams"
+	"github.com/looplj/axonhub/llm/transformer"
+)
+
+const enrichmentTimeout = 3 * time.Second
+
+// PaidCreditFallbackEvent describes a turn that consumed paid Amp credits while protection was enabled.
+type PaidCreditFallbackEvent struct {
+	ThreadID     string
+	Model        string
+	BillingRoute string
+	TotalCostUSD float64
+}
+
+// Config configures an Amp OutboundTransformer.
+type Config struct {
+	BaseURL                   string
+	ClientVersion             string
+	Hostname                  string
+	WorkspaceBase             string
+	TokenProvider             *TokenProvider
+	HTTPClient                *httpclient.HttpClient
+	ThreadPool                *ThreadPool
+	PreventPaidCreditFallback bool
+	IncludeCostInfo           bool
+	IncludeContextAnalysis    bool
+	IsPaused                  func() bool
+	OnPaidCreditFallback      func(ctx context.Context, ev PaidCreditFallbackEvent)
+}
+
+// OutboundTransformer implements transformer.Outbound and pipeline.ChannelCustomizedExecutor for Amp.
+type OutboundTransformer struct {
+	baseURL                   string
+	clientVersion             string
+	hostname                  string
+	workspaceBase             string
+	tokens                    *TokenProvider
+	client                    *Client
+	pool                      *ThreadPool
+	preventPaidCreditFallback bool
+	includeCostInfo           bool
+	includeContextAnalysis    bool
+	isPaused                  func() bool
+	onPaidCreditFallback      func(ctx context.Context, ev PaidCreditFallbackEvent)
+}
+
+var (
+	_ transformer.Outbound               = (*OutboundTransformer)(nil)
+	_ pipeline.ChannelCustomizedExecutor = (*OutboundTransformer)(nil)
+)
+
+// NewOutboundTransformerWithConfig creates an Amp outbound transformer.
+func NewOutboundTransformerWithConfig(cfg *Config) (*OutboundTransformer, error) {
+	if cfg == nil {
+		return nil, errors.New("config is required for Amp transformer")
+	}
+	if cfg.TokenProvider == nil {
+		return nil, errors.New("TokenProvider is required for Amp transformer")
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	clientVersion := strings.TrimSpace(cfg.ClientVersion)
+	if clientVersion == "" {
+		clientVersion = DefaultCLIVersion
+	}
+	hostname := strings.TrimSpace(cfg.Hostname)
+	if hostname == "" {
+		hostname = DefaultHostname
+	}
+	workspaceBase := strings.TrimSpace(cfg.WorkspaceBase)
+	if workspaceBase == "" {
+		workspaceBase = DefaultWorkspaceBase
+	}
+	pool := cfg.ThreadPool
+	if pool == nil {
+		pool = NewThreadPool()
+	}
+
+	return &OutboundTransformer{
+		baseURL:                   baseURL,
+		clientVersion:             clientVersion,
+		hostname:                  hostname,
+		workspaceBase:             workspaceBase,
+		tokens:                    cfg.TokenProvider,
+		client:                    NewClient(cfg.TokenProvider, cfg.HTTPClient),
+		pool:                      pool,
+		preventPaidCreditFallback: cfg.PreventPaidCreditFallback,
+		includeCostInfo:           cfg.IncludeCostInfo,
+		includeContextAnalysis:    cfg.IncludeContextAnalysis,
+		isPaused:                  cfg.IsPaused,
+		onPaidCreditFallback:      cfg.OnPaidCreditFallback,
+	}, nil
+}
+
+// Client returns the underlying Amp HTTP client (useful for model fetching/testing).
+func (t *OutboundTransformer) Client() *Client { return t.client }
+
+// TokenProvider returns the configured Amp TokenProvider.
+func (t *OutboundTransformer) TokenProvider() *TokenProvider { return t.tokens }
+
+func (t *OutboundTransformer) APIFormat() llm.APIFormat {
+	return llm.APIFormatAmpThread
+}
+
+// AllowPassThroughBody disables passthrough because Amp uses RivetKit WebSocket JSON-RPC.
+func (t *OutboundTransformer) AllowPassThroughBody(_ context.Context, _ *llm.Request, _ *httpclient.Request) bool {
+	return false
+}
+
+func (t *OutboundTransformer) TransformRequest(_ context.Context, llmReq *llm.Request) (*httpclient.Request, error) {
+	hostname, wsPath, projectDisplay := ResolveBootstrapEnv(t.hostname, t.workspaceBase, time.Now())
+	chatReq, err := buildAmpChatRequest(llmReq, hostname, wsPath, projectDisplay)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(chatReq)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal amp request: %w", err)
+	}
+	headers := make(http.Header)
+	headers.Set("Content-Type", "application/json")
+	headers.Set("User-Agent", t.tokens.UserAgent())
+	t.tokens.ApplyAmpHeaders(headers, true)
+
+	return &httpclient.Request{
+		Method:                  http.MethodPost,
+		URL:                     t.baseURL + "/api/thread-actors",
+		Headers:                 headers,
+		Body:                    body,
+		JSONBody:                body,
+		ContentType:             "application/json",
+		APIFormat:               llm.APIFormatAmpThread.String(),
+		SkipInboundHeaderFilter: func(string) bool { return true },
+	}, nil
+}
+
+func (t *OutboundTransformer) TransformResponse(_ context.Context, httpResp *httpclient.Response) (*llm.Response, error) {
+	if httpResp == nil {
+		return nil, errors.New("amp response is nil")
+	}
+	var resp llm.Response
+	if err := json.Unmarshal(httpResp.Body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to decode aggregated amp response: %w", err)
+	}
+	return &resp, nil
+}
+
+func (t *OutboundTransformer) TransformStream(_ context.Context, req *httpclient.Request, stream streams.Stream[*httpclient.StreamEvent]) (streams.Stream[*llm.Response], error) {
+	model := ""
+	if req != nil && len(req.Body) > 0 {
+		var parsed ampChatRequest
+		if json.Unmarshal(req.Body, &parsed) == nil {
+			model = parsed.Model
+		}
+	}
+	return newAmpEventStream(model, stream), nil
+}
+
+func (t *OutboundTransformer) AggregateStreamChunks(_ context.Context, req *httpclient.Request, chunks []*httpclient.StreamEvent) ([]byte, llm.ResponseMeta, error) {
+	model := ""
+	if req != nil && len(req.Body) > 0 {
+		var parsed ampChatRequest
+		if json.Unmarshal(req.Body, &parsed) == nil {
+			model = parsed.Model
+		}
+	}
+	resp, ampMeta, meta, err := aggregateEventsWithMeta(model, chunks, false)
+	if err != nil {
+		return nil, llm.ResponseMeta{}, err
+	}
+	body, err := marshalAggregatedResponse(resp, ampMeta)
+	if err != nil {
+		return nil, llm.ResponseMeta{}, fmt.Errorf("failed to marshal aggregated amp response: %w", err)
+	}
+	return body, meta, nil
+}
+
+func (t *OutboundTransformer) TransformError(_ context.Context, httpErr *httpclient.Error) *llm.ResponseError {
+	if httpErr == nil {
+		return nil
+	}
+	msg := strings.TrimSpace(string(httpErr.Body))
+	if msg == "" {
+		msg = httpErr.Error()
+	}
+	if len(msg) > 512 {
+		msg = msg[:512] + "..."
+	}
+	status := httpErr.StatusCode
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	return &llm.ResponseError{
+		StatusCode: status,
+		Detail: llm.ErrorDetail{
+			Message: msg,
+			Type:    "upstream_error",
+		},
+	}
+}
+
+func (t *OutboundTransformer) CustomizeExecutor(base pipeline.Executor) pipeline.Executor {
+	return &ampExecutor{transformer: t, base: base}
+}
+
+type ampExecutor struct {
+	transformer *OutboundTransformer
+	base        pipeline.Executor
+}
+
+func (e *ampExecutor) pausedError() *llm.ResponseError {
+	return &llm.ResponseError{
+		StatusCode: http.StatusServiceUnavailable,
+		Detail: llm.ErrorDetail{
+			Message: "Amp channel is temporarily paused by paid-credit fallback protection",
+			Type:    "channel_paused",
+			Code:    PauseReasonPaidCreditFallback,
+		},
+	}
+}
+
+func (e *ampExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error) {
+	var capturedHeaders http.Header
+	reqClone := *req
+	origOnHeaders := req.OnResponseHeaders
+	reqClone.OnResponseHeaders = func(hctx context.Context, hdr http.Header) {
+		capturedHeaders = hdr.Clone()
+		if origOnHeaders != nil {
+			origOnHeaders(hctx, hdr)
+		}
+	}
+
+	stream, err := e.DoStream(ctx, &reqClone)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = stream.Close() }()
+
+	var events []*httpclient.StreamEvent
+	for stream.Next() {
+		events = append(events, stream.Current())
+	}
+	if err := stream.Err(); err != nil {
+		return nil, err
+	}
+
+	model := ""
+	if len(req.Body) > 0 {
+		var parsed ampChatRequest
+		if json.Unmarshal(req.Body, &parsed) == nil {
+			model = parsed.Model
+		}
+	}
+
+	resp, ampMeta, _, err := aggregateEventsWithMeta(model, events, true)
+	if err != nil {
+		return nil, err
+	}
+	body, err := marshalAggregatedResponse(resp, ampMeta)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal amp response: %w", err)
+	}
+	if capturedHeaders == nil {
+		capturedHeaders = make(http.Header)
+	}
+	capturedHeaders.Set("Content-Type", "application/json")
+
+	return &httpclient.Response{
+		StatusCode: http.StatusOK,
+		Headers:    capturedHeaders,
+		Body:       body,
+		Request:    req,
+	}, nil
+}
+
+func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (streams.Stream[*httpclient.StreamEvent], error) {
+	if e.transformer.isPaused != nil && e.transformer.isPaused() {
+		return nil, e.pausedError()
+	}
+	if req == nil || len(req.Body) == 0 {
+		return nil, errors.New("amp request body is empty")
+	}
+	var chatReq ampChatRequest
+	if err := json.Unmarshal(req.Body, &chatReq); err != nil {
+		return nil, fmt.Errorf("decode amp request: %w", err)
+	}
+
+	// Build a client using the executor's proxy-aware httpClient when available.
+	client := e.transformer.client
+	if hc, ok := e.base.(*httpclient.HttpClient); ok && hc != nil {
+		client = NewClient(e.transformer.tokens, hc)
+	}
+
+	toolSig := computeToolSignature(chatReq.Tools)
+	hostname := chatReq.Environment.Hostname
+	wsPath := chatReq.Environment.WorkingDirectory
+	projectDisplay := chatReq.Environment.ProjectDisplay
+	if hostname == "" || wsPath == "" {
+		hostname, wsPath, projectDisplay = ResolveBootstrapEnv(e.transformer.hostname, e.transformer.workspaceBase, time.Now())
+	}
+
+	pt, trail, reused := e.transformer.pool.Checkout(chatReq.Model, chatReq.SystemPrompt, toolSig, chatReq.Messages)
+	sessionMode := "new"
+	importedHistory := false
+	importedEndsWithTool := false
+
+	if reused {
+		sessionMode = "reused"
+		if pt.hostname != "" {
+			hostname = pt.hostname
+		}
+		if pt.workspacePath != "" {
+			wsPath = pt.workspacePath
+		}
+		if pt.projectDisplay != "" {
+			projectDisplay = pt.projectDisplay
+		}
+	} else {
+		// Create a fresh private threadActor with custom agent-definition.
+		def := &AgentDefinition{
+			Kind:                    "agent-definition",
+			Model:                   chatReq.Model,
+			Instructions:            chatReq.SystemPrompt,
+			OmitDefaultSystemPrompt: lo.ToPtr(true),
+			Tools:                   chatReq.ToolNames,
+			ReasoningEffort:         chatReq.ReasoningEffort,
+		}
+		ta := &ThreadAgent{
+			Type:       "custom-agent",
+			Definition: def,
+		}
+		creds, err := client.CreateOrAttachThreadActor(ctx, CreateThreadActorRequest{
+			ExecutorType: "local-client",
+			ThreadAgent:  ta,
+			ThreadMeta: &ThreadMeta{
+				Visibility:     "private",
+				SharedGroupIDs: []string{},
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		// Cold-start multi-turn history: natively import prior turns via POST /import.
+		if len(chatReq.Messages) > 1 {
+			endsWithTool := chatReq.Messages[len(chatReq.Messages)-1].Role == "tool"
+			toImport := chatReq.Messages[:len(chatReq.Messages)-1]
+			if endsWithTool {
+				toImport = chatReq.Messages
+			}
+			if importMsgs, ok := buildImportMessages(toImport); ok && len(importMsgs) > 0 {
+				status, _, ierr := client.ImportThreadMessages(ctx, creds, map[string]any{
+					"id":        creds.ThreadID,
+					"v":         len(importMsgs),
+					"agentMode": chatReq.Model,
+					"messages":  importMsgs,
+				})
+				if ierr == nil && status >= 200 && status < 300 {
+					importedHistory = true
+					importedEndsWithTool = endsWithTool
+					sessionMode = "imported"
+				}
+			}
+		}
+
+		sess, err := DialThreadSession(ctx, client, creds)
+		if err != nil {
+			return nil, err
+		}
+		if err := sess.ExecutorBootstrap(ctx, BootstrapOptions{
+			ThreadAgent:    ta,
+			Tools:          chatReq.Tools,
+			Workspace:      wsPath,
+			ProjectDisplay: projectDisplay,
+			Hostname:       hostname,
+		}); err != nil {
+			_ = sess.Close()
+			return nil, fmt.Errorf("amp executor_bootstrap failed: %w", err)
+		}
+		if _, err := sess.Resume(ctx, 0); err != nil {
+			_ = sess.Close()
+			return nil, fmt.Errorf("amp client_resume failed: %w", err)
+		}
+		if chatReq.Temperature != nil {
+			_ = sess.UpdateThreadSettings(ctx, map[string]any{
+				"anthropic.temperature": *chatReq.Temperature,
+			})
+		}
+
+		pt = &PooledThread{
+			session:        sess,
+			client:         client,
+			model:          chatReq.Model,
+			system:         chatReq.SystemPrompt,
+			toolSig:        toolSig,
+			hostname:       hostname,
+			workspacePath:  wsPath,
+			projectDisplay: projectDisplay,
+			pendingToolIDs: make(map[string]struct{}),
+			lastUsed:       time.Now(),
+		}
+		pt.mu.Lock()
+	}
+
+	threadID := pt.session.ThreadID()
+	threadURL := e.transformer.baseURL + "/threads/" + threadID
+	costURL := threadURL + "/usage"
+	created := time.Now().Unix()
+
+	// Emit synthetic X-Amp-* headers immediately so even failed/canceled executions record the thread link.
+	syntheticHeaders := buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostname, wsPath, "", nil)
+	if req.OnResponseHeaders != nil {
+		req.OnResponseHeaders(ctx, syntheticHeaders)
+	}
+
+	// Dispatch the next turn into threadActor.
+	dispatchErr := func() error {
+		if reused {
+			if len(pt.pendingToolIDs) > 0 && len(trail) > 0 && trail[0].Role == "tool" {
+				for _, tm := range trail {
+					if tm.Role != "tool" {
+						continue
+					}
+					if err := pt.session.SendToolResult(ctx, tm.ToolCallID, tm.Text, tm.IsError); err != nil {
+						return fmt.Errorf("amp send tool result failed: %w", err)
+					}
+					delete(pt.pendingToolIDs, tm.ToolCallID)
+				}
+				return nil
+			}
+			last := trail[len(trail)-1]
+			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", false)
+			return err
+		}
+
+		if importedHistory {
+			if importedEndsWithTool {
+				_, err := pt.session.AppendUserMessage(ctx, []map[string]any{
+					{"type": "text", "text": "Continue based on the tool result above."},
+				}, "", false)
+				return err
+			}
+			last := chatReq.Messages[len(chatReq.Messages)-1]
+			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", false)
+			return err
+		}
+
+		if len(chatReq.Messages) == 1 {
+			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(chatReq.Messages[0]), "", false)
+			return err
+		}
+
+		// Fallback if POST /import failed on cold-start multi-turn request.
+		transcript := formatHistoryFallback(chatReq.Messages)
+		_, err := pt.session.AppendUserMessage(ctx, []map[string]any{{"type": "text", "text": transcript}}, "", false)
+		return err
+	}()
+	if dispatchErr != nil {
+		sess := pt.session
+		pt.session = nil
+		pt.mu.Unlock()
+		if sess != nil {
+			_ = sess.Close()
+		}
+		return nil, dispatchErr
+	}
+
+	ch := make(chan *httpclient.StreamEvent, 128)
+	streamCtx, streamCancel := context.WithCancel(ctx)
+
+	ch <- makeAmpStreamEvent(ampEventMeta, ampMetaPayload{
+		ThreadID:         threadID,
+		ThreadURL:        threadURL,
+		CostBreakdownURL: costURL,
+		SessionMode:      sessionMode,
+		Hostname:         hostname,
+		WorkingDirectory: wsPath,
+		ProjectDisplay:   projectDisplay,
+		RequestedModel:   chatReq.Model,
+		CustomToolNames:  chatReq.CustomToolNames,
+		Created:          created,
+	})
+
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("amp turn streaming goroutine panic", "thread_id", threadID, "panic", r)
+				select {
+				case ch <- makeAmpStreamEvent(ampEventError, ampErrorPayload{Message: fmt.Sprintf("internal amp stream panic: %v", r)}):
+				default:
+				}
+			}
+			close(ch)
+		}()
+
+		turn, err := pt.session.WaitTurn(streamCtx, &StreamCallbacks{
+			OnTextDelta: func(text string) {
+				select {
+				case ch <- makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Text: text}):
+				case <-streamCtx.Done():
+				}
+			},
+			OnThinkingDelta: func(thinking string) {
+				select {
+				case ch <- makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Thinking: thinking}):
+				case <-streamCtx.Done():
+				}
+			},
+			OnSignature: func(sig string) {
+				select {
+				case ch <- makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Signature: sig}):
+				case <-streamCtx.Done():
+				}
+			},
+			OnToolCallDelta: func(index int, id, name, argsDelta string) {
+				select {
+				case ch <- makeAmpStreamEvent(ampEventToolCall, ampToolCallPayload{
+					Index:     index,
+					ID:        id,
+					Name:      name,
+					Arguments: argsDelta,
+				}):
+				case <-streamCtx.Done():
+				}
+			},
+		})
+		if err != nil {
+			sess := pt.session
+			pt.session = nil
+			pt.mu.Unlock()
+			if sess != nil {
+				_ = sess.Close()
+			}
+			if streamCtx.Err() == nil {
+				ch <- makeAmpStreamEvent(ampEventError, ampErrorPayload{Message: err.Error()})
+			}
+			return
+		}
+
+		// Record assistant message in conversation history and return live thread to pool.
+		assistantMsg := ampMessage{
+			Role:      "assistant",
+			Text:      turn.Text,
+			Thinking:  turn.Thinking,
+			Signature: turn.Signature,
+		}
+		pt.pendingToolIDs = make(map[string]struct{})
+		for _, tc := range turn.ToolCalls {
+			assistantMsg.ToolCalls = append(assistantMsg.ToolCalls, ampToolCall{
+				ID:        tc.ID,
+				Name:      tc.Name,
+				Arguments: tc.Args,
+			})
+			pt.pendingToolIDs[tc.ID] = struct{}{}
+		}
+		updatedConv := make([]ampMessage, len(chatReq.Messages)+1)
+		copy(updatedConv, chatReq.Messages)
+		updatedConv[len(chatReq.Messages)] = assistantMsg
+		nextKey := conversationKey(chatReq.Model, chatReq.SystemPrompt, toolSig, updatedConv)
+
+		pt.mu.Unlock()
+		e.transformer.pool.Put(nextKey, pt)
+
+		// Emit finish immediately so downstream SSE receives finish_reason + usage with zero added latency.
+		rawUpstream := ""
+		if turn.Usage != nil {
+			rawUpstream = turn.Usage.Model
+		}
+		normalizedUpstream := NormalizeUpstreamModel(chatReq.Model, rawUpstream)
+
+		ch <- makeAmpStreamEvent(ampEventFinish, ampFinishPayload{
+			MessageID:     turn.MessageID,
+			UpstreamModel: normalizedUpstream,
+			RawUpstream:   rawUpstream,
+			StopReason:    turn.StopReason,
+			Usage:         turn.Usage,
+		})
+
+		// Optional post-turn enrichment: threadDisplayCostInfo + context-analysis (short timeout, never fails the turn).
+		var (
+			costInfo        *ThreadDisplayCostInfo
+			routingEntries  []ModelRoutingEntry
+			billingRoute    string
+			paidCreditsUsed bool
+			contextAnalysis *ContextAnalysis
+		)
+		if e.transformer.includeCostInfo || e.transformer.preventPaidCreditFallback {
+			enrichCtx, enrichCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
+			if ci, cerr := client.GetThreadDisplayCostInfo(enrichCtx, threadID); cerr == nil && ci != nil {
+				costInfo = ci
+				routingEntries, billingRoute, paidCreditsUsed = ParseCostInfoRouting(ci)
+			}
+			enrichCancel()
+		}
+		if e.transformer.includeContextAnalysis {
+			enrichCtx, enrichCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
+			if ca, cerr := client.GetContextAnalysis(enrichCtx, threadID); cerr == nil && ca != nil {
+				contextAnalysis = ca
+			}
+			enrichCancel()
+		}
+
+		var totalCostPtr *float64
+		if costInfo != nil {
+			totalCostPtr = costInfo.TotalCostUSD
+		}
+		if req.OnResponseHeaders != nil && (billingRoute != "" || totalCostPtr != nil) {
+			req.OnResponseHeaders(ctx, buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostname, wsPath, billingRoute, totalCostPtr))
+		}
+
+		if paidCreditsUsed && e.transformer.preventPaidCreditFallback && e.transformer.onPaidCreditFallback != nil {
+			totalCost := 0.0
+			if costInfo != nil && costInfo.TotalCostUSD != nil {
+				totalCost = *costInfo.TotalCostUSD
+			} else if costInfo != nil && costInfo.CostBreakdown != nil {
+				totalCost = costInfo.CostBreakdown.PaidUSD
+			}
+			e.transformer.onPaidCreditFallback(context.WithoutCancel(ctx), PaidCreditFallbackEvent{
+				ThreadID:     threadID,
+				Model:        chatReq.Model,
+				BillingRoute: billingRoute,
+				TotalCostUSD: totalCost,
+			})
+		}
+
+		if billingRoute != "" || costInfo != nil || contextAnalysis != nil || len(routingEntries) > 0 || paidCreditsUsed {
+			ch <- makeAmpStreamEvent(ampEventEnrichment, ampEnrichmentPayload{
+				BillingRoute:    billingRoute,
+				PaidCreditsUsed: paidCreditsUsed,
+				ModelRouting:    routingEntries,
+				CostInfo:        costInfo,
+				ContextAnalysis: contextAnalysis,
+			})
+		}
+		ch <- makeAmpStreamEvent(ampEventDone, map[string]any{"ok": true})
+	}()
+
+	return &ampChannelStream{
+		ch:     ch,
+		cancel: streamCancel,
+	}, nil
+}
+
+func buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostname, workingDir, billingRoute string, totalCostUSD *float64) http.Header {
+	h := make(http.Header)
+	if threadID != "" {
+		h.Set("X-Amp-Thread-Id", threadID)
+	}
+	if threadURL != "" {
+		h.Set("X-Amp-Thread-Url", threadURL)
+	}
+	if costURL != "" {
+		h.Set("X-Amp-Cost-Url", costURL)
+	}
+	if sessionMode != "" {
+		h.Set("X-Amp-Session-Mode", sessionMode)
+	}
+	if hostname != "" {
+		h.Set("X-Amp-Hostname", hostname)
+	}
+	if workingDir != "" {
+		h.Set("X-Amp-Working-Directory", workingDir)
+	}
+	if billingRoute != "" {
+		h.Set("X-Amp-Billing-Route", billingRoute)
+	}
+	if totalCostUSD != nil {
+		h.Set("X-Amp-Cost-Usd", fmt.Sprintf("%.4f", *totalCostUSD))
+	}
+	return h
+}
+
+type ampChannelStream struct {
+	ch      <-chan *httpclient.StreamEvent
+	cancel  context.CancelFunc
+	current *httpclient.StreamEvent
+}
+
+func (s *ampChannelStream) Next() bool {
+	ev, ok := <-s.ch
+	if !ok {
+		return false
+	}
+	s.current = ev
+	return true
+}
+
+func (s *ampChannelStream) Current() *httpclient.StreamEvent { return s.current }
+func (s *ampChannelStream) Err() error                       { return nil }
+func (s *ampChannelStream) Close() error {
+	s.cancel()
+	return nil
+}

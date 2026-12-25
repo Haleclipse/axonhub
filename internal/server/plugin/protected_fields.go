@@ -79,6 +79,8 @@ var attemptProtocolControls = map[llm.APIFormat]protocolControls{
 	// devin/outbound.go places the JSON ChatRequest envelope in Body and maps model_uid
 	// plus cache/billing controls from these top-level fields.
 	llm.APIFormatDevinChat: {exact: []string{"model", "model_uid", "plan_billed", "cache_key"}},
+	// amp/outbound.go places the JSON ampChatRequest envelope in Body.
+	llm.APIFormatAmpThread: {exact: []string{"protocol", "model", "stream"}},
 	// AI SDK formats are inbound-only today. Routing controls remain host-owned
 	// if a future outbound uses these formats.
 	llm.APIFormatAiSDKText:       chatControls,

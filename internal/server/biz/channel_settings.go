@@ -29,6 +29,7 @@ import (
 type UpdateChannelSettingsInput struct {
 	Realtime                    *objects.ChannelRealtimeConfig        `json:"realtime"`
 	Devin                       *objects.ChannelDevinSettings         `json:"devin"`
+	Amp                         *objects.ChannelAmpSettings           `json:"amp"`
 	ExtraModelPrefix            *string                               `json:"extraModelPrefix"`
 	ModelMappings               []objects.ModelMapping                `json:"modelMappings"`
 	AutoTrimedModelPrefixes     []string                              `json:"autoTrimedModelPrefixes"`
@@ -72,6 +73,11 @@ func (i *UpdateChannelSettingsInput) Apply(base *objects.ChannelSettings) object
 		cp := *i.Devin
 		merged.Devin = &cp
 		normalizeDevinSettings(&merged)
+	}
+	if i.Amp != nil {
+		cp := *i.Amp
+		merged.Amp = &cp
+		normalizeAmpSettings(&merged)
 	}
 
 	if i.ExtraModelPrefix != nil {

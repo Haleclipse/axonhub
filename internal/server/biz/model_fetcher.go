@@ -520,6 +520,15 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 	}
 
 	channelType := channel.Type(input.ChannelType)
+	if channelType == channel.TypeAmp {
+		hc := f.httpClient
+		if proxyConfig != nil {
+			hc = hc.WithProxy(proxyConfig)
+		}
+		hc = hc.WithRejectHTTPSDowngrade()
+		useSavedPersistence := savedChannel != nil && (input.APIKey == nil || strings.TrimSpace(*input.APIKey) == "")
+		return f.fetchAmpModels(ctx, input.BaseURL, apiKey, useSavedPersistence, savedChannel, hc), nil
+	}
 	if channelType == channel.TypeClaudecode {
 		if apiKey == "" {
 			return claudeCodePreset(catalogNoCredentials), nil

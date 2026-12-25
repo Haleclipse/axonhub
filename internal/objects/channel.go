@@ -176,6 +176,8 @@ type ChannelSettings struct {
 	Realtime *ChannelRealtimeConfig `json:"realtime,omitempty"`
 	// Devin owns Devin-specific fallback protection and CLI metadata settings.
 	Devin *ChannelDevinSettings `json:"devin,omitempty"`
+	// Amp owns Amp-specific runner/workspace identity, cost/context logging, and optional fallback protection.
+	Amp *ChannelAmpSettings `json:"amp,omitempty"`
 	// ExtraModelPrefix sets the channel accept the model with the extra prefix.
 	// e.g. a channel
 	// supported_modles is ["deepseek-chat", "deepseek-reasoner"]

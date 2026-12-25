@@ -137,6 +137,13 @@ func reportedModel(body []byte, format llm.APIFormat, eventType string, stream b
 				return devin.CanonicalModelFromUID(uid)
 			}
 		}
+	case llm.APIFormatAmpThread:
+		if !stream {
+			return jsonModel(body, "amp.model", "amp.raw_upstream_model")
+		}
+		if eventType == "amp.finish" {
+			return jsonModel(body, "upstream_model", "raw_upstream_model")
+		}
 	case llm.APIFormatOpenAIChatCompletion, llm.APIFormatOpenAICompletion, llm.APIFormatOllamaChat:
 		// Cline wraps an OpenAI-compatible response in a success/data envelope.
 		if gjson.GetBytes(body, "success").Type == gjson.True {

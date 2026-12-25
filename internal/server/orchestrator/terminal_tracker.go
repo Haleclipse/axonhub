@@ -113,6 +113,9 @@ func isNonChoiceTerminalEvent(event *httpclient.StreamEvent) bool {
 	if event.Type == "end_stream" && gjson.GetBytes(event.Data, "code").String() != "" {
 		return true
 	}
+	if event.Type == "amp.done" || event.Type == "amp.error" {
+		return true
+	}
 	return isResponsesTerminalEvent(event.Type) ||
 		isResponsesTerminalEvent(eventType) ||
 		event.Type == "message_stop" ||

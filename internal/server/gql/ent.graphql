@@ -1328,6 +1328,7 @@ enum ChannelType @goModel(model: "github.com/looplj/axonhub/internal/ent/channel
   commandcode_anthropic
   commandcodes
   devin
+  amp
   typesafe
   cloudflare
 }

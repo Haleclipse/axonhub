@@ -897,8 +897,8 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 		} else if len(c.Credentials.GetEnabledCredentialRefs(c.DisabledAPIKeys)) == 0 {
 			return nil, errors.New("no enabled Vertex credential configured")
 		}
-	case channel.TypeCodex, channel.TypeClaudecode:
-		if !c.Credentials.IsOAuth() && len(enabledKeys) == 0 {
+	case channel.TypeCodex, channel.TypeClaudecode, channel.TypeAmp:
+		if !c.Credentials.IsOAuth() && len(enabledKeys) == 0 && strings.TrimSpace(overrideAPIKey) == "" {
 			return nil, fmt.Errorf("missing credentials: oauth or api key required for channel %s", c.Name)
 		}
 	case channel.TypeGithubCopilot, channel.TypeXaiSubscription:
@@ -957,6 +957,12 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 	}
 	if c.Type == channel.TypeDevin {
 		if err := validateDevinBaseURL(c.BaseURL); err != nil {
+			return nil, err
+		}
+		httpClient = httpClient.WithRejectHTTPSDowngrade()
+	}
+	if c.Type == channel.TypeAmp {
+		if err := validateAmpBaseURL(c.BaseURL); err != nil {
 			return nil, err
 		}
 		httpClient = httpClient.WithRejectHTTPSDowngrade()
@@ -1632,6 +1638,15 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 		ch.Outbound = transformer
 
 		return ch, nil
+	case channel.TypeAmp:
+		transformer, err := svc.buildAmpOutbound(c, ch, c.BaseURL, httpClient)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create outbound transformer: %w", err)
+		}
+
+		ch.Outbound = transformer
+
+		return ch, nil
 	case channel.TypeCodex, channel.TypeFenno:
 		transport := primaryEndpointTransport(c, llm.APIFormatOpenAIResponse.String())
 		transformer, err := svc.buildCodexOutbound(c, ch, c.BaseURL, transport, "", httpClient)
@@ -2034,6 +2049,9 @@ func (svc *ChannelService) refreshOAuthTokenWithClient(ctx context.Context, db *
 		}
 		// NOTE：必须是使用 APIKey 字段，不能使用 API Keys 字段
 		updated.APIKey = credJSON
+		if ch.Type == channel.TypeAmp {
+			updated.APIKeys = nil
+		}
 	}
 
 	updated.OAuth = refreshed
@@ -2054,10 +2072,16 @@ func (svc *ChannelService) refreshOAuthTokenWithClient(ctx context.Context, db *
 			}
 
 			var winner *oauth.OAuthCredentials
-			if current.Type == ch.Type && current.Credentials.IsOAuth() {
-				winner, reloadErr = current.Credentials.ResolveOAuthCredentials()
-				if reloadErr != nil {
-					return &oauth.CredentialConflictError{}
+			if current.Type == ch.Type {
+				if current.Credentials.IsOAuth() {
+					winner, reloadErr = current.Credentials.ResolveOAuthCredentials()
+					if reloadErr != nil {
+						return &oauth.CredentialConflictError{}
+					}
+				} else if current.Type == channel.TypeAmp {
+					if ampCreds, isStatic, ampErr := resolveAmpCredentials(current, "", current.BaseURL); ampErr == nil && !isStatic {
+						winner = ampCreds
+					}
 				}
 			}
 			return &oauth.CredentialConflictError{Credentials: winner}

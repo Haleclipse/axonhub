@@ -98,6 +98,12 @@ models:
   ChannelDevinSettingsInput:
     model:
       - github.com/looplj/axonhub/internal/objects.ChannelDevinSettings
+  ChannelAmpSettings:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelAmpSettings
+  ChannelAmpSettingsInput:
+    model:
+      - github.com/looplj/axonhub/internal/objects.ChannelAmpSettings
   ClaudeCodeSafeguardsSettings:
     model: github.com/looplj/axonhub/internal/server/biz.ClaudeCodeSafeguardsSettings
   ClaudeCodeSafeguardsConfig:

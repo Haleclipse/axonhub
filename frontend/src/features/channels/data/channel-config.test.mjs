@@ -634,3 +634,41 @@ test('Devin exposes channel type, default models, settings, quota typing, and lo
     assert.ok(system['system.quota.collection.providers.devin']);
   }
 });
+
+test('Amp exposes channel type, default models, settings, PKCE OAuth UI, and locales', () => {
+  const schema = read('features/channels/data/schema.ts');
+  const channelsConfig = read('features/channels/data/config_channels.ts');
+  const providersConfig = read('features/channels/data/config_providers.ts');
+  const channelsGql = read('features/channels/data/channels.ts');
+  const dialog = read('features/channels/components/channels-action-dialog.tsx');
+  const ampApi = read('features/channels/data/amp.ts');
+  const ampSettings = read('features/channels/components/amp-channel-settings.tsx');
+
+  assert.match(schema, /apiFormatSchema[\s\S]*'amp\/thread'/);
+  assert.match(schema, /channelTypeSchema[\s\S]*'amp'/);
+  assert.match(schema, /channelAmpSettingsSchema[\s\S]*preventPaidCreditFallback/);
+  assert.match(schema, /channelSettingsSchema[\s\S]*amp:\s*channelAmpSettingsSchema/);
+  assert.match(channelsConfig, /amp:\s*{[\s\S]*baseURL:\s*'https:\/\/ampcode\.com'[\s\S]*apiFormat:\s*'amp\/thread'/);
+  assert.match(providersConfig, /amp:\s*{[\s\S]*channelTypes:\s*\['amp'\]/);
+  assert.ok((channelsGql.match(/amp \{ hostname workspaceBase clientVersion preventPaidCreditFallback fallbackCooldownMinutes includeCostInfo includeContextAnalysis \}/g) || []).length >= 9);
+  assert.match(dialog, /amp:\s*settingsForSubmit\?\.amp,/);
+  assert.match(dialog, /<AmpChannelSettings[\s\S]*proxyConfig=\{proxyConfig\}/);
+  assert.match(ampApi, /\/admin\/amp\/oauth\/start/);
+  assert.match(ampApi, /\/admin\/amp\/oauth\/exchange/);
+  assert.match(ampSettings, /Halley-MacbookPro/);
+  assert.match(ampSettings, /\/User\/Runner\/WorkSpace/);
+  assert.match(ampSettings, /form\.setValue\('credentials\.apiKeys'/);
+
+  for (const locale of ['en', 'zh-CN']) {
+    const channels = parseLocale(locale);
+    const models = JSON.parse(read(`locales/${locale}/models.json`));
+    assert.equal(channels['channels.types.amp'], 'Amp');
+    assert.equal(channels['channels.providers.amp'], 'Amp');
+    assert.ok(channels['channels.dialogs.fields.apiFormat.formats.amp/thread']);
+    assert.ok(channels['channels.dialogs.fields.amp.hostname.label']);
+    assert.ok(channels['channels.dialogs.fields.amp.workspaceBase.label']);
+    assert.ok(channels['channels.dialogs.fields.amp.preventPaidCreditFallback.label']);
+    assert.ok(channels['channels.dialogs.amp.pkce.start']);
+    assert.ok(models['models.dialogs.association.conditions.formatOptions.amp/thread']);
+  }
+});

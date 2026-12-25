@@ -610,6 +610,12 @@ func (svc *ChannelService) createChannel(ctx context.Context, input ent.CreateCh
 		}
 		normalizeDevinSettings(input.Settings)
 	}
+	if input.Type == channel.TypeAmp {
+		if err := validateAmpBaseURL(lo.FromPtr(input.BaseURL)); err != nil {
+			return nil, err
+		}
+		normalizeAmpSettings(input.Settings)
+	}
 
 	if err := NormalizeAPIKeyAutoDisableRules(input.Policies); err != nil {
 		return nil, err
@@ -1114,6 +1120,12 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 			return nil, err
 		}
 		normalizeDevinSettings(input.Settings)
+	}
+	if effectiveType == channel.TypeAmp {
+		if err := validateAmpBaseURL(effectiveBaseURL); err != nil {
+			return nil, err
+		}
+		normalizeAmpSettings(input.Settings)
 	}
 
 	// Check if name is being updated and if it conflicts with existing channels

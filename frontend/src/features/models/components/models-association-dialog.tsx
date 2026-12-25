@@ -65,6 +65,7 @@ const requestFormatConditionOptions = [
   'seedance/video',
   'commandcode/generate',
   'devin/chat',
+  'amp/thread',
 ] as const;
 
 const contentFeatureConditionFields = [

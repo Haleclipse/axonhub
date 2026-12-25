@@ -113,6 +113,7 @@ export function mergeChannelSettingsForUpdate(
   return {
     realtime: pick('realtime', existing?.realtime ?? null),
     devin: pick('devin', existing?.devin ?? null),
+    amp: pick('amp', existing?.amp ?? null),
     extraModelPrefix: pick('extraModelPrefix', existing?.extraModelPrefix ?? ''),
     modelMappings: pick('modelMappings', existing?.modelMappings ?? []),
     autoTrimedModelPrefixes: pick('autoTrimedModelPrefixes', existing?.autoTrimedModelPrefixes ?? []),

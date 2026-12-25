@@ -456,6 +456,16 @@ type ComplexityRoot struct {
 		UsageLogs               func(childComplexity int, after *entgql.Cursor[int], first *int, before *entgql.Cursor[int], last *int, orderBy *ent.UsageLogOrder, where *ent.UsageLogWhereInput) int
 	}
 
+	ChannelAmpSettings struct {
+		ClientVersion             func(childComplexity int) int
+		FallbackCooldownMinutes   func(childComplexity int) int
+		Hostname                  func(childComplexity int) int
+		IncludeContextAnalysis    func(childComplexity int) int
+		IncludeCostInfo           func(childComplexity int) int
+		PreventPaidCreditFallback func(childComplexity int) int
+		WorkspaceBase             func(childComplexity int) int
+	}
+
 	ChannelConnection struct {
 		Edges      func(childComplexity int) int
 		PageInfo   func(childComplexity int) int
@@ -678,6 +688,7 @@ type ComplexityRoot struct {
 	ChannelSettings struct {
 		APIKeyRoundRobinSwitchAfter func(childComplexity int) int
 		APIKeyStrategy              func(childComplexity int) int
+		Amp                         func(childComplexity int) int
 		AutoTrimedModelPrefixes     func(childComplexity int) int
 		BodyOverrideOperations      func(childComplexity int) int
 		Devin                       func(childComplexity int) int
@@ -4401,6 +4412,49 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.complexity.Channel.UsageLogs(childComplexity, args["after"].(*entgql.Cursor[int]), args["first"].(*int), args["before"].(*entgql.Cursor[int]), args["last"].(*int), args["orderBy"].(*ent.UsageLogOrder), args["where"].(*ent.UsageLogWhereInput)), true
 
+	case "ChannelAmpSettings.clientVersion":
+		if e.complexity.ChannelAmpSettings.ClientVersion == nil {
+			break
+		}
+
+		return e.complexity.ChannelAmpSettings.ClientVersion(childComplexity), true
+	case "ChannelAmpSettings.fallbackCooldownMinutes":
+		if e.complexity.ChannelAmpSettings.FallbackCooldownMinutes == nil {
+			break
+		}
+
+		return e.complexity.ChannelAmpSettings.FallbackCooldownMinutes(childComplexity), true
+	case "ChannelAmpSettings.hostname":
+		if e.complexity.ChannelAmpSettings.Hostname == nil {
+			break
+		}
+
+		return e.complexity.ChannelAmpSettings.Hostname(childComplexity), true
+	case "ChannelAmpSettings.includeContextAnalysis":
+		if e.complexity.ChannelAmpSettings.IncludeContextAnalysis == nil {
+			break
+		}
+
+		return e.complexity.ChannelAmpSettings.IncludeContextAnalysis(childComplexity), true
+	case "ChannelAmpSettings.includeCostInfo":
+		if e.complexity.ChannelAmpSettings.IncludeCostInfo == nil {
+			break
+		}
+
+		return e.complexity.ChannelAmpSettings.IncludeCostInfo(childComplexity), true
+	case "ChannelAmpSettings.preventPaidCreditFallback":
+		if e.complexity.ChannelAmpSettings.PreventPaidCreditFallback == nil {
+			break
+		}
+
+		return e.complexity.ChannelAmpSettings.PreventPaidCreditFallback(childComplexity), true
+	case "ChannelAmpSettings.workspaceBase":
+		if e.complexity.ChannelAmpSettings.WorkspaceBase == nil {
+			break
+		}
+
+		return e.complexity.ChannelAmpSettings.WorkspaceBase(childComplexity), true
+
 	case "ChannelConnection.edges":
 		if e.complexity.ChannelConnection.Edges == nil {
 			break
@@ -5217,6 +5271,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.complexity.ChannelSettings.APIKeyStrategy(childComplexity), true
+	case "ChannelSettings.amp":
+		if e.complexity.ChannelSettings.Amp == nil {
+			break
+		}
+
+		return e.complexity.ChannelSettings.Amp(childComplexity), true
 	case "ChannelSettings.autoTrimedModelPrefixes":
 		if e.complexity.ChannelSettings.AutoTrimedModelPrefixes == nil {
 			break
@@ -13890,6 +13950,7 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
 		ec.unmarshalInputCatalogImportScope,
 		ec.unmarshalInputCatalogImportSelection,
 		ec.unmarshalInputCatalogRouteChoice,
+		ec.unmarshalInputChannelAmpSettingsInput,
 		ec.unmarshalInputChannelCredentialsInput,
 		ec.unmarshalInputChannelDevinSettingsInput,
 		ec.unmarshalInputChannelEndpointInput,
@@ -24848,6 +24909,8 @@ func (ec *executionContext) fieldContext_Channel_settings(_ context.Context, fie
 				return ec.fieldContext_ChannelSettings_realtime(ctx, field)
 			case "devin":
 				return ec.fieldContext_ChannelSettings_devin(ctx, field)
+			case "amp":
+				return ec.fieldContext_ChannelSettings_amp(ctx, field)
 			case "extraModelPrefix":
 				return ec.fieldContext_ChannelSettings_extraModelPrefix(ctx, field)
 			case "modelMappings":
@@ -25587,6 +25650,209 @@ func (ec *executionContext) fieldContext_Channel_liveLimiterStats(_ context.Cont
 				return ec.fieldContext_ChannelLimiterStats_queueSize(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type ChannelLimiterStats", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelAmpSettings_hostname(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelAmpSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelAmpSettings_hostname,
+		func(ctx context.Context) (any, error) {
+			return obj.Hostname, nil
+		},
+		nil,
+		ec.marshalOString2string,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelAmpSettings_hostname(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelAmpSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelAmpSettings_workspaceBase(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelAmpSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelAmpSettings_workspaceBase,
+		func(ctx context.Context) (any, error) {
+			return obj.WorkspaceBase, nil
+		},
+		nil,
+		ec.marshalOString2string,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelAmpSettings_workspaceBase(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelAmpSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelAmpSettings_clientVersion(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelAmpSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelAmpSettings_clientVersion,
+		func(ctx context.Context) (any, error) {
+			return obj.ClientVersion, nil
+		},
+		nil,
+		ec.marshalOString2string,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelAmpSettings_clientVersion(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelAmpSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelAmpSettings_preventPaidCreditFallback(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelAmpSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelAmpSettings_preventPaidCreditFallback,
+		func(ctx context.Context) (any, error) {
+			return obj.PreventPaidCreditFallback, nil
+		},
+		nil,
+		ec.marshalOBoolean2ᚖbool,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelAmpSettings_preventPaidCreditFallback(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelAmpSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelAmpSettings_fallbackCooldownMinutes(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelAmpSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelAmpSettings_fallbackCooldownMinutes,
+		func(ctx context.Context) (any, error) {
+			return obj.FallbackCooldownMinutes, nil
+		},
+		nil,
+		ec.marshalOInt2ᚖint,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelAmpSettings_fallbackCooldownMinutes(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelAmpSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelAmpSettings_includeCostInfo(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelAmpSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelAmpSettings_includeCostInfo,
+		func(ctx context.Context) (any, error) {
+			return obj.IncludeCostInfo, nil
+		},
+		nil,
+		ec.marshalOBoolean2ᚖbool,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelAmpSettings_includeCostInfo(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelAmpSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelAmpSettings_includeContextAnalysis(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelAmpSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelAmpSettings_includeContextAnalysis,
+		func(ctx context.Context) (any, error) {
+			return obj.IncludeContextAnalysis, nil
+		},
+		nil,
+		ec.marshalOBoolean2ᚖbool,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelAmpSettings_includeContextAnalysis(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelAmpSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
 		},
 	}
 	return fc, nil
@@ -29976,6 +30242,51 @@ func (ec *executionContext) fieldContext_ChannelSettings_devin(_ context.Context
 				return ec.fieldContext_ChannelDevinSettings_pauseReason(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type ChannelDevinSettings", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _ChannelSettings_amp(ctx context.Context, field graphql.CollectedField, obj *objects.ChannelSettings) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_ChannelSettings_amp,
+		func(ctx context.Context) (any, error) {
+			return obj.Amp, nil
+		},
+		nil,
+		ec.marshalOChannelAmpSettings2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelAmpSettings,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_ChannelSettings_amp(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "ChannelSettings",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "hostname":
+				return ec.fieldContext_ChannelAmpSettings_hostname(ctx, field)
+			case "workspaceBase":
+				return ec.fieldContext_ChannelAmpSettings_workspaceBase(ctx, field)
+			case "clientVersion":
+				return ec.fieldContext_ChannelAmpSettings_clientVersion(ctx, field)
+			case "preventPaidCreditFallback":
+				return ec.fieldContext_ChannelAmpSettings_preventPaidCreditFallback(ctx, field)
+			case "fallbackCooldownMinutes":
+				return ec.fieldContext_ChannelAmpSettings_fallbackCooldownMinutes(ctx, field)
+			case "includeCostInfo":
+				return ec.fieldContext_ChannelAmpSettings_includeCostInfo(ctx, field)
+			case "includeContextAnalysis":
+				return ec.fieldContext_ChannelAmpSettings_includeContextAnalysis(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type ChannelAmpSettings", field.Name)
 		},
 	}
 	return fc, nil
@@ -77892,6 +78203,75 @@ func (ec *executionContext) unmarshalInputCatalogRouteChoice(ctx context.Context
 	return it, nil
 }
 
+func (ec *executionContext) unmarshalInputChannelAmpSettingsInput(ctx context.Context, obj any) (objects.ChannelAmpSettings, error) {
+	var it objects.ChannelAmpSettings
+	asMap := map[string]any{}
+	for k, v := range obj.(map[string]any) {
+		asMap[k] = v
+	}
+
+	fieldsInOrder := [...]string{"hostname", "workspaceBase", "clientVersion", "preventPaidCreditFallback", "fallbackCooldownMinutes", "includeCostInfo", "includeContextAnalysis"}
+	for _, k := range fieldsInOrder {
+		v, ok := asMap[k]
+		if !ok {
+			continue
+		}
+		switch k {
+		case "hostname":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("hostname"))
+			data, err := ec.unmarshalOString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Hostname = data
+		case "workspaceBase":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("workspaceBase"))
+			data, err := ec.unmarshalOString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.WorkspaceBase = data
+		case "clientVersion":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("clientVersion"))
+			data, err := ec.unmarshalOString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.ClientVersion = data
+		case "preventPaidCreditFallback":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("preventPaidCreditFallback"))
+			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.PreventPaidCreditFallback = data
+		case "fallbackCooldownMinutes":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("fallbackCooldownMinutes"))
+			data, err := ec.unmarshalOInt2ᚖint(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.FallbackCooldownMinutes = data
+		case "includeCostInfo":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("includeCostInfo"))
+			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.IncludeCostInfo = data
+		case "includeContextAnalysis":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("includeContextAnalysis"))
+			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.IncludeContextAnalysis = data
+		}
+	}
+
+	return it, nil
+}
+
 func (ec *executionContext) unmarshalInputChannelCredentialsInput(ctx context.Context, obj any) (objects.ChannelCredentials, error) {
 	var it objects.ChannelCredentials
 	asMap := map[string]any{}
@@ -80946,7 +81326,7 @@ func (ec *executionContext) unmarshalInputChannelSettingsInput(ctx context.Conte
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"realtime", "devin", "extraModelPrefix", "modelMappings", "autoTrimedModelPrefixes", "hideOriginalModels", "hideMappedModels", "lowercaseModelId", "proxy", "transformOptions", "headerOverrideOperations", "bodyOverrideOperations", "passThroughUserAgent", "passThroughBody", "syncModelPrices", "preferResponsesWebSocket", "rateLimit", "retryableStatusCodes", "retryableErrorPatterns", "maxSingleChannelRetries", "responseTimeout", "modelProtocols", "apiKeyStrategy", "apiKeyRoundRobinSwitchAfter", "providerQuota", "quotaRoutingMode"}
+	fieldsInOrder := [...]string{"realtime", "devin", "amp", "extraModelPrefix", "modelMappings", "autoTrimedModelPrefixes", "hideOriginalModels", "hideMappedModels", "lowercaseModelId", "proxy", "transformOptions", "headerOverrideOperations", "bodyOverrideOperations", "passThroughUserAgent", "passThroughBody", "syncModelPrices", "preferResponsesWebSocket", "rateLimit", "retryableStatusCodes", "retryableErrorPatterns", "maxSingleChannelRetries", "responseTimeout", "modelProtocols", "apiKeyStrategy", "apiKeyRoundRobinSwitchAfter", "providerQuota", "quotaRoutingMode"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
@@ -80967,6 +81347,13 @@ func (ec *executionContext) unmarshalInputChannelSettingsInput(ctx context.Conte
 				return it, err
 			}
 			it.Devin = data
+		case "amp":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("amp"))
+			data, err := ec.unmarshalOChannelAmpSettingsInput2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelAmpSettings(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Amp = data
 		case "extraModelPrefix":
 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("extraModelPrefix"))
 			data, err := ec.unmarshalOString2string(ctx, v)
@@ -97485,7 +97872,7 @@ func (ec *executionContext) unmarshalInputUpdateChannelSettingsInput(ctx context
 		asMap[k] = v
 	}
 
-	fieldsInOrder := [...]string{"realtime", "devin", "extraModelPrefix", "modelMappings", "autoTrimedModelPrefixes", "hideOriginalModels", "hideMappedModels", "lowercaseModelId", "proxy", "transformOptions", "headerOverrideOperations", "bodyOverrideOperations", "passThroughUserAgent", "passThroughBody", "syncModelPrices", "preferResponsesWebSocket", "rateLimit", "retryableStatusCodes", "retryableErrorPatterns", "modelProtocols", "apiKeyStrategy", "apiKeyRoundRobinSwitchAfter", "providerQuota", "quotaRoutingMode"}
+	fieldsInOrder := [...]string{"realtime", "devin", "amp", "extraModelPrefix", "modelMappings", "autoTrimedModelPrefixes", "hideOriginalModels", "hideMappedModels", "lowercaseModelId", "proxy", "transformOptions", "headerOverrideOperations", "bodyOverrideOperations", "passThroughUserAgent", "passThroughBody", "syncModelPrices", "preferResponsesWebSocket", "rateLimit", "retryableStatusCodes", "retryableErrorPatterns", "modelProtocols", "apiKeyStrategy", "apiKeyRoundRobinSwitchAfter", "providerQuota", "quotaRoutingMode"}
 	for _, k := range fieldsInOrder {
 		v, ok := asMap[k]
 		if !ok {
@@ -97506,6 +97893,13 @@ func (ec *executionContext) unmarshalInputUpdateChannelSettingsInput(ctx context
 				return it, err
 			}
 			it.Devin = data
+		case "amp":
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("amp"))
+			data, err := ec.unmarshalOChannelAmpSettingsInput2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelAmpSettings(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Amp = data
 		case "extraModelPrefix":
 			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("extraModelPrefix"))
 			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
@@ -106476,6 +106870,54 @@ func (ec *executionContext) _Channel(ctx context.Context, sel ast.SelectionSet, 
 	return out
 }
 
+var channelAmpSettingsImplementors = []string{"ChannelAmpSettings"}
+
+func (ec *executionContext) _ChannelAmpSettings(ctx context.Context, sel ast.SelectionSet, obj *objects.ChannelAmpSettings) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, channelAmpSettingsImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("ChannelAmpSettings")
+		case "hostname":
+			out.Values[i] = ec._ChannelAmpSettings_hostname(ctx, field, obj)
+		case "workspaceBase":
+			out.Values[i] = ec._ChannelAmpSettings_workspaceBase(ctx, field, obj)
+		case "clientVersion":
+			out.Values[i] = ec._ChannelAmpSettings_clientVersion(ctx, field, obj)
+		case "preventPaidCreditFallback":
+			out.Values[i] = ec._ChannelAmpSettings_preventPaidCreditFallback(ctx, field, obj)
+		case "fallbackCooldownMinutes":
+			out.Values[i] = ec._ChannelAmpSettings_fallbackCooldownMinutes(ctx, field, obj)
+		case "includeCostInfo":
+			out.Values[i] = ec._ChannelAmpSettings_includeCostInfo(ctx, field, obj)
+		case "includeContextAnalysis":
+			out.Values[i] = ec._ChannelAmpSettings_includeContextAnalysis(ctx, field, obj)
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
 var channelConnectionImplementors = []string{"ChannelConnection"}
 
 func (ec *executionContext) _ChannelConnection(ctx context.Context, sel ast.SelectionSet, obj *ent.ChannelConnection) graphql.Marshaler {
@@ -108484,6 +108926,8 @@ func (ec *executionContext) _ChannelSettings(ctx context.Context, sel ast.Select
 			out.Values[i] = ec._ChannelSettings_realtime(ctx, field, obj)
 		case "devin":
 			out.Values[i] = ec._ChannelSettings_devin(ctx, field, obj)
+		case "amp":
+			out.Values[i] = ec._ChannelSettings_amp(ctx, field, obj)
 		case "extraModelPrefix":
 			out.Values[i] = ec._ChannelSettings_extraModelPrefix(ctx, field, obj)
 		case "modelMappings":
@@ -135439,6 +135883,21 @@ func (ec *executionContext) marshalOChannel2ᚖgithubᚗcomᚋloopljᚋaxonhub�
 		return graphql.Null
 	}
 	return ec._Channel(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalOChannelAmpSettings2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelAmpSettings(ctx context.Context, sel ast.SelectionSet, v *objects.ChannelAmpSettings) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return ec._ChannelAmpSettings(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalOChannelAmpSettingsInput2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelAmpSettings(ctx context.Context, v any) (*objects.ChannelAmpSettings, error) {
+	if v == nil {
+		return nil, nil
+	}
+	res, err := ec.unmarshalInputChannelAmpSettingsInput(ctx, v)
+	return &res, graphql.ErrorOnPath(ctx, err)
 }
 
 func (ec *executionContext) marshalOChannelCredentials2ᚖgithubᚗcomᚋloopljᚋaxonhubᚋinternalᚋobjectsᚐChannelCredentials(ctx context.Context, sel ast.SelectionSet, v *objects.ChannelCredentials) graphql.Marshaler {
