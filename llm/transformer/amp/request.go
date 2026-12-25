@@ -433,6 +433,19 @@ func parseDataURLImage(raw string) (ampImage, bool) {
 	}, true
 }
 
+func normalizeAmpImageMediaType(raw string) (mediaType, ext string) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "image/jpeg", "image/jpg":
+		return "image/jpeg", "jpg"
+	case "image/gif":
+		return "image/gif", "gif"
+	case "image/webp":
+		return "image/webp", "webp"
+	default:
+		return "image/png", "png"
+	}
+}
+
 func buildUserContentBlocks(m ampMessage) []map[string]any {
 	var blocks []map[string]any
 	if m.Text != "" {
@@ -441,21 +454,36 @@ func buildUserContentBlocks(m ampMessage) []map[string]any {
 			"text": m.Text,
 		})
 	}
-	for _, img := range m.Images {
+	for idx, img := range m.Images {
 		if img.Data != "" {
+			// Amp threadActor image schema (_Ve) requires camelCase "mediaType" and non-empty "sourcePath".
+			mediaType, ext := normalizeAmpImageMediaType(img.MediaType)
 			blocks = append(blocks, map[string]any{
 				"type": "image",
 				"source": map[string]any{
-					"type":       "base64",
-					"media_type": img.MediaType,
-					"data":       img.Data,
+					"type":      "base64",
+					"mediaType": mediaType,
+					"data":      img.Data,
 				},
+				"sourcePath": fmt.Sprintf("image-%d.%s", idx+1, ext),
 			})
 		} else if img.URL != "" {
-			blocks = append(blocks, map[string]any{
-				"type": "text",
-				"text": "[Image: " + img.URL + "]",
-			})
+			u := strings.TrimSpace(img.URL)
+			if strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://") {
+				blocks = append(blocks, map[string]any{
+					"type": "image",
+					"source": map[string]any{
+						"type": "url",
+						"url":  u,
+					},
+					"sourcePath": u,
+				})
+			} else {
+				blocks = append(blocks, map[string]any{
+					"type": "text",
+					"text": "[Image: " + u + "]",
+				})
+			}
 		}
 	}
 	if len(blocks) == 0 {

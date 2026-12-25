@@ -1368,16 +1368,13 @@ func TestTokenProvider_AmpCLIRefreshParity(t *testing.T) {
 }
 
 func TestThreadSession_ProactiveReauthorize(t *testing.T) {
-	origBase := wsReauthBaseInterval
-	origJitter := wsReauthJitter
-	origRetry := wsReauthRetryDelay
-	wsReauthBaseInterval = 40 * time.Millisecond
-	wsReauthJitter = 0
-	wsReauthRetryDelay = 10 * time.Millisecond
+	origBase := wsReauthBaseIntervalNs.Swap(int64(40 * time.Millisecond))
+	origJitter := wsReauthJitterNs.Swap(0)
+	origRetry := wsReauthRetryDelayNs.Swap(int64(10 * time.Millisecond))
 	t.Cleanup(func() {
-		wsReauthBaseInterval = origBase
-		wsReauthJitter = origJitter
-		wsReauthRetryDelay = origRetry
+		wsReauthBaseIntervalNs.Store(origBase)
+		wsReauthJitterNs.Store(origJitter)
+		wsReauthRetryDelayNs.Store(origRetry)
 	})
 
 	const threadID = "T-01a2ad00-0000-7000-8000-000000000010"
@@ -1764,6 +1761,41 @@ func TestBuildImportMessages_IncludesMessageIDAndState(t *testing.T) {
 	require.True(t, strings.HasPrefix(msgs[2]["messageId"].(string), "M-"))
 	resBlocks := msgs[2]["content"].([]map[string]any)
 	require.Equal(t, blocks[1]["id"], resBlocks[0]["toolUseID"])
+}
+
+func TestBuildUserContentBlocks_AmpImageSchema(t *testing.T) {
+	blocks := buildUserContentBlocks(ampMessage{
+		Role: "user",
+		Text: "check screenshot",
+		Images: []ampImage{
+			{MediaType: "image/webp", Data: "UklGRg=="},
+			{MediaType: "image/jpg", Data: "/9j/4AAQ"},
+			{URL: "https://example.com/pic.png"},
+		},
+	})
+	require.Len(t, blocks, 4)
+
+	// Base64 webp uses camelCase mediaType + non-empty sourcePath (never Anthropic media_type).
+	img1 := blocks[1]
+	require.Equal(t, "image", img1["type"])
+	require.Equal(t, "image-1.webp", img1["sourcePath"])
+	src1 := img1["source"].(map[string]any)
+	require.Equal(t, "base64", src1["type"])
+	require.Equal(t, "image/webp", src1["mediaType"])
+	require.Equal(t, "UklGRg==", src1["data"])
+	_, hasSnake := src1["media_type"]
+	require.False(t, hasSnake, "Amp image source must not use snake_case media_type")
+
+	// image/jpg normalizes to Amp's allowed enum image/jpeg.
+	img2 := blocks[2]
+	require.Equal(t, "image-2.jpg", img2["sourcePath"])
+	require.Equal(t, "image/jpeg", img2["source"].(map[string]any)["mediaType"])
+
+	// HTTPS URL image uses Amp's url source + sourcePath.
+	img3 := blocks[3]
+	require.Equal(t, "image", img3["type"])
+	require.Equal(t, "https://example.com/pic.png", img3["sourcePath"])
+	require.Equal(t, map[string]any{"type": "url", "url": "https://example.com/pic.png"}, img3["source"])
 }
 
 func mustJSON(v any) []byte {
