@@ -292,25 +292,36 @@ func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
 						"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
 					}))
-					// Stream thinking + text + final message_added + idle state_changed.
-					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
-						"jsonrpc": "2.0", "method": "event",
-						"params": map[string]any{
-							"type": "message_delta", "index": 0,
-							"delta": map[string]any{"type": "thinking_delta", "index": 0, "thinking": "hmm"},
+					// Emit real Amp threadActor wire notifications: delta + message_added (complete) + agent_state (idle).
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON([]map[string]any{
+						{
+							"jsonrpc": "2.0",
+							"method":  "delta",
+							"params": map[string]any{
+								"messageId":  "M-123",
+								"role":       "assistant",
+								"blockIndex": 0,
+								"blocks":     []map[string]any{{"type": "thinking", "thinking": "hmm"}},
+								"state":      "generating",
+							},
+						},
+						{
+							"jsonrpc": "2.0",
+							"method":  "delta",
+							"params": map[string]any{
+								"messageId":  "M-123",
+								"role":       "assistant",
+								"blockIndex": 1,
+								"blocks":     []map[string]any{{"type": "text", "text": "Hello Amp"}},
+								"state":      "generating",
+							},
 						},
 					}))
 					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
-						"jsonrpc": "2.0", "method": "event",
+						"jsonrpc": "2.0",
+						"method":  "message_added",
 						"params": map[string]any{
-							"type": "message_delta", "index": 0,
-							"delta": map[string]any{"type": "text_delta", "index": 1, "text": "Hello Amp"},
-						},
-					}))
-					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
-						"jsonrpc": "2.0", "method": "event",
-						"params": map[string]any{
-							"type": "message_added", "index": 0,
+							"seq": 2,
 							"message": map[string]any{
 								"role":      "assistant",
 								"messageId": "M-123",
@@ -324,16 +335,14 @@ func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 									"totalInputTokens": 80,
 									"outputTokens":     7,
 								},
-								"state": map[string]any{"type": "complete", "stopReason": "end_turn"},
+								"state": map[string]any{"type": "complete"},
 							},
 						},
 					}))
 					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
-						"jsonrpc": "2.0", "method": "event",
-						"params": map[string]any{
-							"type":  "state_changed",
-							"state": map[string]any{"state": "idle"},
-						},
+						"jsonrpc": "2.0",
+						"method":  "agent_state",
+						"params":  map[string]any{"state": "idle"},
 					}))
 				}
 			}
@@ -451,6 +460,215 @@ func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Hello Amp", *clientResp.Choices[0].Message.Content.Content)
 	require.Equal(t, "hmm", *clientResp.Choices[0].Message.ReasoningContent)
+
+	// Verify non-streaming Do() (used by channel test) completes cleanly via real message_added(complete).
+	nonStreamReq, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:    "openai/gpt-6-luna",
+		Stream:   lo.ToPtr(false),
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("ping")}}},
+	})
+	require.NoError(t, err)
+	nonStreamResp, err := exec.Do(context.Background(), nonStreamReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, nonStreamResp.StatusCode)
+	parsedNonStream, err := out.TransformResponse(context.Background(), nonStreamResp)
+	require.NoError(t, err)
+	require.Equal(t, "Hello Amp", *parsedNonStream.Choices[0].Message.Content.Content)
+}
+
+func TestWaitTurn_RealAmpToolLeaseAndErrorSet(t *testing.T) {
+	t.Run("delta tool_use + tool_lease acks synchronously and completes", func(t *testing.T) {
+		const threadID = "T-01a2ad00-0000-7000-8000-000000000002"
+		var acked atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/api/thread-actors":
+				_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: threadID, WSToken: "ws_2"})
+			case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				ctx := r.Context()
+				for {
+					_, data, err := conn.Read(ctx)
+					if err != nil {
+						return
+					}
+					if string(data) == "ping" {
+						_ = conn.Write(ctx, websocket.MessageText, []byte("pong"))
+						continue
+					}
+					var rpc struct {
+						ID     string `json:"id"`
+						Method string `json:"method"`
+					}
+					if json.Unmarshal(data, &rpc) != nil {
+						continue
+					}
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+					}))
+					switch rpc.Method {
+					case "executor_tool_lease_ack":
+						acked.Add(1)
+					case "client_append_user_msg":
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "delta",
+							"params": map[string]any{
+								"messageId":  "M-tool",
+								"role":       "assistant",
+								"blockIndex": 0,
+								"blocks": []map[string]any{{
+									"type":                  "tool_use",
+									"id":                    "TU-1",
+									"name":                  "tool_search",
+									"inputPartialJSONDelta": map[string]any{"json": `{"q":"auth"}`},
+								}},
+								"state": "tool_use",
+							},
+						}))
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-tool",
+									"content": []map[string]any{{
+										"type":  "tool_use",
+										"id":    "TU-1",
+										"name":  "tool_search",
+										"input": map[string]any{"q": "auth"},
+									}},
+									"state": map[string]any{"type": "complete"},
+								},
+							},
+						}))
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "tool_lease",
+							"params": map[string]any{
+								"toolCallId": "TU-1",
+								"toolName":   "tool_search",
+								"args":       map[string]any{"q": "auth"},
+							},
+						}))
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tp, err := NewTokenProvider(TokenProviderParams{
+			BaseURL:     srv.URL,
+			Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+			StaticKey:   true,
+		})
+		require.NoError(t, err)
+		out, err := NewOutboundTransformerWithConfig(&Config{
+			BaseURL:       srv.URL,
+			TokenProvider: tp,
+		})
+		require.NoError(t, err)
+
+		req, err := out.TransformRequest(context.Background(), &llm.Request{
+			Model:    "openai/gpt-6-luna",
+			Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("search")}}},
+			Tools: []llm.Tool{{
+				Type: "function",
+				Function: llm.Function{
+					Name:       "tool_search",
+					Parameters: json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`),
+				},
+			}},
+		})
+		require.NoError(t, err)
+
+		exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+		resp, err := exec.Do(context.Background(), req)
+		require.NoError(t, err)
+		parsed, err := out.TransformResponse(context.Background(), resp)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), acked.Load())
+		require.Len(t, parsed.Choices[0].Message.ToolCalls, 1)
+		require.Equal(t, "tool_search", parsed.Choices[0].Message.ToolCalls[0].Function.Name)
+		require.Equal(t, `{"q":"auth"}`, parsed.Choices[0].Message.ToolCalls[0].Function.Arguments)
+	})
+
+	t.Run("error_set returns actor error immediately", func(t *testing.T) {
+		const threadID = "T-01a2ad00-0000-7000-8000-000000000003"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/api/thread-actors":
+				_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: threadID, WSToken: "ws_3"})
+			case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				ctx := r.Context()
+				for {
+					_, data, err := conn.Read(ctx)
+					if err != nil {
+						return
+					}
+					var rpc struct {
+						ID     string `json:"id"`
+						Method string `json:"method"`
+					}
+					if json.Unmarshal(data, &rpc) != nil {
+						continue
+					}
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+					}))
+					if rpc.Method == "client_append_user_msg" {
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "error_set",
+							"params": map[string]any{
+								"error": map[string]any{
+									"code":             "insufficient_credits",
+									"message":          "Insufficient credits",
+									"modelProvider":    "openai",
+									"upstreamProvider": "amp",
+								},
+							},
+						}))
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tp, err := NewTokenProvider(TokenProviderParams{
+			BaseURL:     srv.URL,
+			Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+			StaticKey:   true,
+		})
+		require.NoError(t, err)
+		out, err := NewOutboundTransformerWithConfig(&Config{
+			BaseURL:       srv.URL,
+			TokenProvider: tp,
+		})
+		require.NoError(t, err)
+
+		req, err := out.TransformRequest(context.Background(), &llm.Request{
+			Model:    "openai/gpt-6-luna",
+			Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hi")}}},
+		})
+		require.NoError(t, err)
+
+		exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+		_, err = exec.Do(context.Background(), req)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "Insufficient credits")
+	})
 }
 
 func TestResponsesAPI_CustomToolStreamAndPoolReuse(t *testing.T) {

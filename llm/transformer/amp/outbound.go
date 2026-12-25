@@ -573,8 +573,10 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			if sess != nil {
 				_ = sess.Close()
 			}
-			if streamCtx.Err() == nil {
-				ch <- makeAmpStreamEvent(ampEventError, ampErrorPayload{Message: err.Error()})
+			// Always surface WaitTurn errors unless the consumer explicitly closed the stream.
+			select {
+			case ch <- makeAmpStreamEvent(ampEventError, ampErrorPayload{Message: err.Error()}):
+			default:
 			}
 			return
 		}
@@ -678,6 +680,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	}()
 
 	return &ampChannelStream{
+		ctx:    ctx,
 		ch:     ch,
 		cancel: streamCancel,
 	}, nil
@@ -713,22 +716,31 @@ func buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostnam
 }
 
 type ampChannelStream struct {
+	ctx     context.Context
 	ch      <-chan *httpclient.StreamEvent
 	cancel  context.CancelFunc
 	current *httpclient.StreamEvent
+	seenEnd bool
+	err     error
 }
 
 func (s *ampChannelStream) Next() bool {
 	ev, ok := <-s.ch
 	if !ok {
+		if !s.seenEnd && s.ctx != nil && s.ctx.Err() != nil {
+			s.err = s.ctx.Err()
+		}
 		return false
+	}
+	if ev != nil && (ev.Type == ampEventDone || ev.Type == ampEventError) {
+		s.seenEnd = true
 	}
 	s.current = ev
 	return true
 }
 
 func (s *ampChannelStream) Current() *httpclient.StreamEvent { return s.current }
-func (s *ampChannelStream) Err() error                       { return nil }
+func (s *ampChannelStream) Err() error                       { return s.err }
 func (s *ampChannelStream) Close() error {
 	s.cancel()
 	return nil
