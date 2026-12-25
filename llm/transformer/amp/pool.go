@@ -23,13 +23,13 @@ import (
 )
 
 const (
-	defaultPoolIdleTTL      = 10 * time.Minute
+	defaultPoolIdleTTL      = 30 * time.Minute
 	defaultPoolEvictTick    = 1 * time.Minute
 	defaultPoolMaxEntries   = 128
 	defaultPoolArchiveDelay = 5 * time.Second
 )
 
-// PooledThread represents one live threadActor session keyed by conversation prefix.
+// PooledThread represents one live threadActor session reusable across turns.
 type PooledThread struct {
 	mu             sync.Mutex
 	session        *ThreadSession
@@ -37,33 +37,77 @@ type PooledThread struct {
 	model          string
 	system         string
 	toolSig        string
+	sessionKey     string
 	hostname       string
 	workspacePath  string
 	projectDisplay string
+	exactKey       string
+	looseKey       string
+	msgCount       int
 	pendingToolIDs map[string]struct{}
+	indexedTools   []string
 	lastUsed       time.Time
 }
 
 // ThreadPool holds idle live Amp threadActor sessions for a single AxonHub channel.
+// Sessions are indexed across four lookup tiers:
+//  1. pending tool_call ID (exact match for tool result continuations even if system/tools drift)
+//  2. exact conversation prefix (model + system + toolSig + canonical messages)
+//  3. system-tolerant conversation prefix (model + canonical messages, when no pending tools)
+//  4. explicit client session key (prompt_cache_key / session_id, for multi-turn continuations)
 type ThreadPool struct {
-	mu      sync.Mutex
-	entries map[string]*PooledThread
-	idleTTL time.Duration
-	maxSize int
-	stopCh  chan struct{}
-	stopped sync.Once
+	mu        sync.Mutex
+	entries   map[string]*PooledThread // exactKey -> pt
+	byLoose   map[string]*PooledThread // looseKey -> pt
+	byToolID  map[string]*PooledThread // pending toolCallID -> pt
+	bySession map[string]*PooledThread // model\0sessionKey -> pt
+	idleTTL   time.Duration
+	maxSize   int
+	stopCh    chan struct{}
+	stopped   sync.Once
 }
 
 // NewThreadPool constructs a ThreadPool and starts its background idle eviction loop.
 func NewThreadPool() *ThreadPool {
 	p := &ThreadPool{
-		entries: make(map[string]*PooledThread),
-		idleTTL: defaultPoolIdleTTL,
-		maxSize: defaultPoolMaxEntries,
-		stopCh:  make(chan struct{}),
+		entries:   make(map[string]*PooledThread),
+		byLoose:   make(map[string]*PooledThread),
+		byToolID:  make(map[string]*PooledThread),
+		bySession: make(map[string]*PooledThread),
+		idleTTL:   defaultPoolIdleTTL,
+		maxSize:   defaultPoolMaxEntries,
+		stopCh:    make(chan struct{}),
 	}
 	go p.evictLoop()
 	return p
+}
+
+func sessionIndexKey(model, sessionKey string) string {
+	if sessionKey == "" {
+		return ""
+	}
+	return model + "\x00" + sessionKey
+}
+
+func (p *ThreadPool) unlinkLocked(pt *PooledThread) {
+	if pt == nil {
+		return
+	}
+	if pt.exactKey != "" && p.entries[pt.exactKey] == pt {
+		delete(p.entries, pt.exactKey)
+	}
+	if pt.looseKey != "" && p.byLoose[pt.looseKey] == pt {
+		delete(p.byLoose, pt.looseKey)
+	}
+	if sk := sessionIndexKey(pt.model, pt.sessionKey); sk != "" && p.bySession[sk] == pt {
+		delete(p.bySession, sk)
+	}
+	for _, tid := range pt.indexedTools {
+		if p.byToolID[tid] == pt {
+			delete(p.byToolID, tid)
+		}
+	}
+	pt.indexedTools = nil
 }
 
 // Close stops background eviction and closes all pooled WebSocket sessions.
@@ -76,9 +120,11 @@ func (p *ThreadPool) Close() {
 	})
 	p.mu.Lock()
 	items := make([]*PooledThread, 0, len(p.entries))
-	for k, pt := range p.entries {
+	for _, pt := range p.entries {
 		items = append(items, pt)
-		delete(p.entries, k)
+	}
+	for _, pt := range items {
+		p.unlinkLocked(pt)
 	}
 	p.mu.Unlock()
 
@@ -109,11 +155,13 @@ func (p *ThreadPool) evictLoop() {
 func (p *ThreadPool) evictExpired(now time.Time) {
 	p.mu.Lock()
 	var expired []*PooledThread
-	for k, pt := range p.entries {
+	for _, pt := range p.entries {
 		if now.Sub(pt.lastUsed) > p.idleTTL {
-			delete(p.entries, k)
 			expired = append(expired, pt)
 		}
+	}
+	for _, pt := range expired {
+		p.unlinkLocked(pt)
 	}
 	p.mu.Unlock()
 
@@ -122,9 +170,9 @@ func (p *ThreadPool) evictExpired(now time.Time) {
 	}
 }
 
-// Checkout removes and returns the longest-prefix matching PooledThread for conv[:len-1..1].
+// Checkout removes and returns a matching live PooledThread across all 4 lookup tiers.
 // Returned PooledThread is locked by the caller until Unlock().
-func (p *ThreadPool) Checkout(model, systemPrompt, toolSig string, conv []ampMessage) (*PooledThread, []ampMessage, bool) {
+func (p *ThreadPool) Checkout(model, systemPrompt, toolSig, sessionKey string, conv []ampMessage) (*PooledThread, []ampMessage, bool) {
 	if p == nil || len(conv) <= 1 {
 		return nil, nil, false
 	}
@@ -134,15 +182,68 @@ func (p *ThreadPool) Checkout(model, systemPrompt, toolSig string, conv []ampMes
 		pt    *PooledThread
 		trail []ampMessage
 	)
-	for prefixLen := len(conv) - 1; prefixLen >= 1; prefixLen-- {
-		key := conversationKey(model, systemPrompt, toolSig, conv[:prefixLen])
-		if cand, ok := p.entries[key]; ok {
-			delete(p.entries, key)
-			pt = cand
-			trail = conv[prefixLen:]
+
+	// Tier 1: Direct pending tool_call ID match (most reliable for agent tool loops).
+	lastAssistantIdx := -1
+	for i := len(conv) - 1; i >= 0; i-- {
+		if conv[i].Role == "assistant" {
+			lastAssistantIdx = i
 			break
 		}
 	}
+	if lastAssistantIdx >= 0 && lastAssistantIdx < len(conv)-1 {
+		for i := lastAssistantIdx + 1; i < len(conv); i++ {
+			if conv[i].Role != "tool" || conv[i].ToolCallID == "" {
+				continue
+			}
+			if cand, ok := p.byToolID[conv[i].ToolCallID]; ok && cand.model == model {
+				p.unlinkLocked(cand)
+				pt = cand
+				trail = conv[lastAssistantIdx+1:]
+				break
+			}
+		}
+	}
+
+	// Tier 2: Exact prefix match (model + system + toolSig + canonical messages).
+	if pt == nil {
+		for prefixLen := len(conv) - 1; prefixLen >= 1; prefixLen-- {
+			key := conversationKey(model, systemPrompt, toolSig, conv[:prefixLen])
+			if cand, ok := p.entries[key]; ok {
+				p.unlinkLocked(cand)
+				pt = cand
+				trail = conv[prefixLen:]
+				break
+			}
+		}
+	}
+
+	// Tier 3: System-tolerant conversation prefix match (handles dynamic timestamps/reminders in system prompt).
+	if pt == nil {
+		for prefixLen := len(conv) - 1; prefixLen >= 2; prefixLen-- {
+			lkey := looseConversationKey(model, conv[:prefixLen])
+			if cand, ok := p.byLoose[lkey]; ok && len(cand.indexedTools) == 0 {
+				p.unlinkLocked(cand)
+				pt = cand
+				trail = conv[prefixLen:]
+				break
+			}
+		}
+	}
+
+	// Tier 4: Explicit client session key (prompt_cache_key / session_id) for multi-turn continuations.
+	if pt == nil && sessionKey != "" {
+		if cand, ok := p.bySession[sessionIndexKey(model, sessionKey)]; ok && len(cand.indexedTools) == 0 {
+			p.unlinkLocked(cand)
+			pt = cand
+			if cand.msgCount > 0 && cand.msgCount < len(conv) {
+				trail = conv[cand.msgCount:]
+			} else {
+				trail = conv[len(conv)-1:]
+			}
+		}
+	}
+
 	p.mu.Unlock()
 
 	if pt == nil {
@@ -163,40 +264,59 @@ func (p *ThreadPool) Checkout(model, systemPrompt, toolSig string, conv []ampMes
 	}
 }
 
-// Put stores a healthy PooledThread back into the pool under its updated conversation prefix key.
-func (p *ThreadPool) Put(key string, pt *PooledThread) {
-	if p == nil || pt == nil || key == "" {
+// Put stores a healthy PooledThread back into the pool under all applicable lookup indexes.
+func (p *ThreadPool) Put(exactKey, looseKey string, pt *PooledThread) {
+	if p == nil || pt == nil || exactKey == "" {
 		return
 	}
 	pt.lastUsed = time.Now()
 
-	var evicted *PooledThread
+	var evicted []*PooledThread
 	p.mu.Lock()
-	if prev, ok := p.entries[key]; ok && prev != pt {
-		evicted = prev
+	p.unlinkLocked(pt)
+
+	if prev, ok := p.entries[exactKey]; ok && prev != pt {
+		p.unlinkLocked(prev)
+		evicted = append(evicted, prev)
 	}
-	p.entries[key] = pt
+	pt.exactKey = exactKey
+	p.entries[exactKey] = pt
+
+	if looseKey != "" {
+		pt.looseKey = looseKey
+		p.byLoose[looseKey] = pt
+	}
+	if sk := sessionIndexKey(pt.model, pt.sessionKey); sk != "" {
+		p.bySession[sk] = pt
+	}
+	pt.indexedTools = pt.indexedTools[:0]
+	for tid := range pt.pendingToolIDs {
+		if tid == "" {
+			continue
+		}
+		p.byToolID[tid] = pt
+		pt.indexedTools = append(pt.indexedTools, tid)
+	}
+
 	if p.maxSize > 0 && len(p.entries) > p.maxSize {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, v := range p.entries {
-			if k == key {
+		var oldest *PooledThread
+		for _, v := range p.entries {
+			if v == pt {
 				continue
 			}
-			if oldestKey == "" || v.lastUsed.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.lastUsed
+			if oldest == nil || v.lastUsed.Before(oldest.lastUsed) {
+				oldest = v
 			}
 		}
-		if oldestKey != "" {
-			evicted = p.entries[oldestKey]
-			delete(p.entries, oldestKey)
+		if oldest != nil {
+			p.unlinkLocked(oldest)
+			evicted = append(evicted, oldest)
 		}
 	}
 	p.mu.Unlock()
 
-	if evicted != nil {
-		evicted.closeSession(false)
+	for _, ev := range evicted {
+		ev.closeSession(false)
 	}
 }
 
@@ -227,6 +347,19 @@ func conversationKey(model, system, toolSig string, msgs []ampMessage) string {
 	h.Write([]byte{0})
 	h.Write([]byte(toolSig))
 	h.Write([]byte{0})
+	writeCanonicalMessages(h, msgs)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func looseConversationKey(model string, msgs []ampMessage) string {
+	h := sha256.New()
+	h.Write([]byte(model))
+	h.Write([]byte{0})
+	writeCanonicalMessages(h, msgs)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func writeCanonicalMessages(h interface{ Write([]byte) (int, error) }, msgs []ampMessage) {
 	// Canonicalize messages so multi-turn reuse matches even when clients strip
 	// thinking/signature blocks or reformat tool call JSON whitespace.
 	canonical := make([]ampMessage, len(msgs))
@@ -251,8 +384,7 @@ func conversationKey(model, system, toolSig string, msgs []ampMessage) string {
 		canonical[i] = cm
 	}
 	b, _ := json.Marshal(canonical)
-	h.Write(b)
-	return hex.EncodeToString(h.Sum(nil))
+	_, _ = h.Write(b)
 }
 
 func canonicalizeJSONArgs(raw string) string {

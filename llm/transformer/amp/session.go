@@ -754,17 +754,20 @@ type TurnResult struct {
 // WaitTurn consumes threadActor events until a single turn finishes (idle / tool_lease / error / cancel).
 func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*TurnResult, error) {
 	type blockState struct {
-		typ       string
-		text      string
-		thinking  string
-		signature string
-		toolID    string
-		toolName  string
-		argsJSON  string
-		toolIndex int
+		typ         string
+		text        string
+		thinking    string
+		signature   string
+		toolID      string
+		toolName    string
+		argsJSON    string
+		toolIndex   int
+		argsEmitted bool
 	}
 
 	blocks := make(map[int]*blockState)
+	toolBlockByID := make(map[string]*blockState)
+	emittedToolIDs := make(map[string]bool)
 	nextToolIdx := 0
 
 	var (
@@ -786,7 +789,64 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 	}
 	defer stopLeaseTimer()
 
+	emitToolArgsOnce := func(idx int, id, name, args string) {
+		if id != "" && emittedToolIDs[id] {
+			return
+		}
+		if args == "" {
+			args = "{}"
+		}
+		if id != "" {
+			emittedToolIDs[id] = true
+			if b, ok := toolBlockByID[id]; ok {
+				b.argsEmitted = true
+				b.argsJSON = args
+				if idx < 0 {
+					idx = b.toolIndex
+				}
+			}
+		}
+		if idx < 0 {
+			idx = nextToolIdx
+			nextToolIdx++
+		}
+		if cb != nil && cb.OnToolCallDelta != nil {
+			cb.OnToolCallDelta(idx, id, name, args)
+		}
+	}
+
+	flushUnemittedToolArgs := func() {
+		maxIdx := -1
+		for idx := range blocks {
+			if idx > maxIdx {
+				maxIdx = idx
+			}
+		}
+		for i := 0; i <= maxIdx; i++ {
+			b, ok := blocks[i]
+			if !ok || b.typ != "tool_use" || b.argsEmitted {
+				continue
+			}
+			if b.toolIndex < 0 {
+				b.toolIndex = nextToolIdx
+				nextToolIdx++
+			}
+			args := b.argsJSON
+			if args == "" {
+				args = "{}"
+			}
+			b.argsEmitted = true
+			if b.toolID != "" {
+				emittedToolIDs[b.toolID] = true
+			}
+			if cb != nil && cb.OnToolCallDelta != nil {
+				cb.OnToolCallDelta(b.toolIndex, b.toolID, b.toolName, args)
+			}
+		}
+	}
+
 	buildResultFromBlocks := func() {
+		flushUnemittedToolArgs()
 		maxIdx := -1
 		for idx := range blocks {
 			if idx > maxIdx {
@@ -953,6 +1013,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 						if blk.ID != "" {
 							cur.toolID = blk.ID
 							expectedToolIDs[blk.ID] = struct{}{}
+							toolBlockByID[blk.ID] = cur
 						}
 						if blk.Name != "" {
 							cur.toolName = blk.Name
@@ -960,36 +1021,29 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 						if cur.toolIndex < 0 && cur.toolID != "" && cur.toolName != "" {
 							cur.toolIndex = nextToolIdx
 							nextToolIdx++
+							// Emit opening call identity immediately; withhold arguments until
+							// Amp delivers the authoritative complete JSON input so truncated
+							// inputPartialJSONDelta chunks can never corrupt downstream JSON.
 							if cb != nil && cb.OnToolCallDelta != nil {
 								cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, "")
 							}
 						}
 						if blk.InputPartialJSONDelta != nil && blk.InputPartialJSONDelta.JSON != "" {
-							delta := blk.InputPartialJSONDelta.JSON
-							cur.argsJSON += delta
-							if cur.toolIndex >= 0 && cb != nil && cb.OnToolCallDelta != nil {
-								cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, delta)
-							}
+							cur.argsJSON += blk.InputPartialJSONDelta.JSON
 						} else if blk.InputPartialJSON != nil && blk.InputPartialJSON.JSON != "" {
-							full := blk.InputPartialJSON.JSON
-							if strings.HasPrefix(full, cur.argsJSON) {
-								delta := full[len(cur.argsJSON):]
-								cur.argsJSON = full
-								if delta != "" && cur.toolIndex >= 0 && cb != nil && cb.OnToolCallDelta != nil {
-									cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, delta)
-								}
-							} else {
-								cur.argsJSON = full
+							cur.argsJSON = blk.InputPartialJSON.JSON
+						}
+						if blk.Complete != nil && *blk.Complete {
+							full := cur.argsJSON
+							if len(blk.Input) > 0 && string(blk.Input) != "null" {
+								full = string(blk.Input)
 							}
-						} else if blk.Complete != nil && *blk.Complete && len(blk.Input) > 0 && string(blk.Input) != "null" {
-							full := string(blk.Input)
-							if cur.argsJSON == "" {
-								cur.argsJSON = full
-								if cur.toolIndex >= 0 && cb != nil && cb.OnToolCallDelta != nil {
-									cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, full)
-								}
-							} else {
-								cur.argsJSON = full
+							if full == "" {
+								full = "{}"
+							}
+							cur.argsJSON = full
+							if !cur.argsEmitted {
+								emitToolArgsOnce(cur.toolIndex, cur.toolID, cur.toolName, full)
 							}
 						}
 					}
@@ -1063,10 +1117,12 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if len(calls) > 0 {
 					gotToolUse = true
 					res.ToolCalls = calls
-					if len(blocks) == 0 && cb != nil && cb.OnToolCallDelta != nil {
-						for i, c := range calls {
-							cb.OnToolCallDelta(i, c.ID, c.Name, c.Args)
+					for _, c := range calls {
+						toolIdx := -1
+						if b, ok := toolBlockByID[c.ID]; ok {
+							toolIdx = b.toolIndex
 						}
+						emitToolArgsOnce(toolIdx, c.ID, c.Name, c.Args)
 					}
 				}
 

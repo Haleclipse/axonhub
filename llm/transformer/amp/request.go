@@ -53,6 +53,7 @@ type ampToolCall struct {
 type ampChatRequest struct {
 	Protocol        string           `json:"protocol"`
 	Model           string           `json:"model"`
+	SessionKey      string           `json:"session_key,omitempty"`
 	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
 	Temperature     *float64         `json:"temperature,omitempty"`
 	MaxTokens       *int64           `json:"max_tokens,omitempty"`
@@ -130,7 +131,31 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 					Arguments: tc.Function.Arguments,
 				})
 			}
-			conv = append(conv, am)
+			// Merge consecutive assistant messages (e.g. OpenAI Responses emits assistant
+			// output_text and function_call as separate items) to match Amp's single-message turn shape.
+			if len(conv) > 0 && conv[len(conv)-1].Role == "assistant" {
+				prev := &conv[len(conv)-1]
+				if am.Text != "" {
+					if prev.Text != "" {
+						prev.Text += "\n" + am.Text
+					} else {
+						prev.Text = am.Text
+					}
+				}
+				if am.Thinking != "" {
+					if prev.Thinking != "" {
+						prev.Thinking += "\n" + am.Thinking
+					} else {
+						prev.Thinking = am.Thinking
+					}
+				}
+				if am.Signature != "" && prev.Signature == "" {
+					prev.Signature = am.Signature
+				}
+				prev.ToolCalls = append(prev.ToolCalls, am.ToolCalls...)
+			} else {
+				conv = append(conv, am)
+			}
 		case "tool":
 			id := ""
 			if m.ToolCallID != nil {
@@ -232,9 +257,21 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 	effort := normalizeReasoningEffort(req.ReasoningEffort)
 	stream := req.Stream != nil && *req.Stream
 
+	sessionKey := ""
+	if req.PromptCacheKey != nil && strings.TrimSpace(*req.PromptCacheKey) != "" {
+		sessionKey = strings.TrimSpace(*req.PromptCacheKey)
+	} else if req.Metadata != nil {
+		if sid := strings.TrimSpace(req.Metadata["session_id"]); sid != "" {
+			sessionKey = sid
+		} else if cid := strings.TrimSpace(req.Metadata["conversation_id"]); cid != "" {
+			sessionKey = cid
+		}
+	}
+
 	return &ampChatRequest{
 		Protocol:        "amp/thread_actor",
 		Model:           model,
+		SessionKey:      sessionKey,
 		ReasoningEffort: effort,
 		Temperature:     req.Temperature,
 		MaxTokens:       req.MaxTokens,
