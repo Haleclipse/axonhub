@@ -111,6 +111,7 @@ func (Channel) Fields() []ent.Field {
 				"zenmux_video",
 				"commandcode",
 				"commandcode_anthropic",
+				"amp",
 				"typesafe",
 				"cloudflare",
 			).

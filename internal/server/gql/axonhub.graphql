@@ -224,6 +224,7 @@ input ChannelRealtimeConfigInput {
 
 type ChannelSettings {
   realtime: ChannelRealtimeConfig
+  amp: ChannelAmpSettings
   extraModelPrefix: String
   modelMappings: [ModelMapping!]
   autoTrimedModelPrefixes: [String!]
@@ -349,8 +350,29 @@ input ModelMappingInput {
   to: String!
 }
 
+type ChannelAmpSettings {
+  hostname: String
+  workspaceBase: String
+  clientVersion: String
+  preventPaidCreditFallback: Boolean
+  fallbackCooldownMinutes: Int
+  includeCostInfo: Boolean
+  includeContextAnalysis: Boolean
+}
+
+input ChannelAmpSettingsInput {
+  hostname: String
+  workspaceBase: String
+  clientVersion: String
+  preventPaidCreditFallback: Boolean
+  fallbackCooldownMinutes: Int
+  includeCostInfo: Boolean
+  includeContextAnalysis: Boolean
+}
+
 input ChannelSettingsInput {
   realtime: ChannelRealtimeConfigInput
+  amp: ChannelAmpSettingsInput
   extraModelPrefix: String
   modelMappings: [ModelMappingInput!]
   autoTrimedModelPrefixes: [String!]
@@ -383,6 +405,7 @@ input ChannelSettingsInput {
 # instead of updateChannel's settings input when only some settings change.
 input UpdateChannelSettingsInput {
   realtime: ChannelRealtimeConfigInput
+  amp: ChannelAmpSettingsInput
   extraModelPrefix: String
   modelMappings: [ModelMappingInput!]
   autoTrimedModelPrefixes: [String!]
