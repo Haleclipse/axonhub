@@ -96,6 +96,13 @@ const (
 	APIFormatSeedanceVideo APIFormat = "seedance/video"
 	APIFormatZenmuxVideo   APIFormat = "zenmux/video"
 
+	// APIFormatAmpThread is Amp's RivetKit threadActor WebSocket JSON-RPC protocol.
+	// TransformRequest emits a JSON-safe wire representation; the outbound executor
+	// drives threadActor creation/reuse, bootstrap, streaming, and metadata capture.
+	// It is a provider-only default endpoint and is intentionally absent from the
+	// configurable format list.
+	APIFormatAmpThread APIFormat = "amp/thread"
+
 	// APIFormatModelScopeImage is the ModelScope-native image protocol. ModelScope
 	// serves image generation and image editing on one async endpoint, so a single
 	// provider format covers both directions. It is a provider-only default
@@ -137,6 +144,7 @@ func AllAPIFormats() []APIFormat {
 		APIFormatSeedanceVideo,
 		APIFormatZenmuxVideo,
 		APIFormatModelScopeImage,
+		APIFormatAmpThread,
 		APIFormatOpenAIRealtimeWebSocket,
 		APIFormatOpenAIRealtime,
 		APIFormatQwenRealtimeWebSocket,

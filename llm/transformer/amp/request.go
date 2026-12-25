@@ -1,0 +1,506 @@
+// 职责: 将 AxonHub 统一 llm.Request 转换为 Amp 内部会话请求、可读执行日志载荷及 POST /import 历史消息格式。
+// 关联文件:
+//   llm/transformer/amp/constants.go
+//   llm/transformer/amp/session.go
+//   llm/transformer/amp/outbound.go
+// 遵循的 Rules:
+//   .agents/rules/go-general.md
+// 注意事项:
+//   插件工具必须显式设置 meta.deferred=false 与 meta.programmaticallyCallable=false，
+//   且 agent-definition.tools 直接传工具名列表（不加 exclude），避免触发 Amp 的 tool_search/code_exec 包装器，
+//   同时允许调用方自定义名为 tool_search 的工具。
+//   POST /import 的 tool_use id 需满足 ^TU-[A-Za-z0-9]{22}$，这里做确定性归一化映射。
+
+package amp
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/looplj/axonhub/llm"
+)
+
+type ampMessage struct {
+	Role       string           `json:"role"`
+	Text       string           `json:"text,omitempty"`
+	Images     []ampImage       `json:"images,omitempty"`
+	Thinking   string           `json:"thinking,omitempty"`
+	Signature  string           `json:"signature,omitempty"`
+	ToolCalls  []ampToolCall    `json:"tool_calls,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	ToolName   string           `json:"tool_name,omitempty"`
+	IsError    bool             `json:"is_error,omitempty"`
+}
+
+type ampImage struct {
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"` // base64 without data: prefix
+	URL       string `json:"url,omitempty"`
+}
+
+type ampToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// ampChatRequest is the JSON-safe request representation serialized onto httpclient.Request.Body.
+// It is directly readable in AxonHub's RequestExecution.request_body AND parsed by ampExecutor.
+type ampChatRequest struct {
+	Protocol        string           `json:"protocol"`
+	Model           string           `json:"model"`
+	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	Temperature     *float64         `json:"temperature,omitempty"`
+	MaxTokens       *int64           `json:"max_tokens,omitempty"`
+	SystemPrompt    string           `json:"system_prompt,omitempty"`
+	ToolChoice      string           `json:"tool_choice,omitempty"`
+	Tools           []ToolDefinition `json:"tools,omitempty"`
+	ToolNames       []string         `json:"tool_names,omitempty"`
+	Messages        []ampMessage     `json:"messages"`
+	Environment     ampLoggedEnv     `json:"environment"`
+	Stream          bool             `json:"stream"`
+}
+
+type ampLoggedEnv struct {
+	Hostname         string `json:"hostname"`
+	WorkingDirectory string `json:"working_directory"`
+	ProjectDisplay   string `json:"project_display"`
+}
+
+func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDisplay string) (*ampChatRequest, error) {
+	if req == nil {
+		return nil, errors.New("amp request is nil")
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		return nil, errors.New("model is required for Amp channel")
+	}
+
+	var sysParts []string
+	var conv []ampMessage
+
+	for _, m := range req.Messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		switch role {
+		case "system", "developer":
+			if txt := extractMessageText(m); txt != "" {
+				sysParts = append(sysParts, txt)
+			}
+		case "user":
+			txt, imgs := extractMessageTextAndImages(m)
+			if txt != "" || len(imgs) > 0 {
+				conv = append(conv, ampMessage{
+					Role:   "user",
+					Text:   txt,
+					Images: imgs,
+				})
+			}
+		case "assistant":
+			am := ampMessage{
+				Role: "assistant",
+				Text: extractMessageText(m),
+			}
+			if m.ReasoningContent != nil && *m.ReasoningContent != "" {
+				am.Thinking = *m.ReasoningContent
+			}
+			if m.ReasoningSignature != nil && *m.ReasoningSignature != "" {
+				am.Signature = *m.ReasoningSignature
+			}
+			for _, tc := range m.ToolCalls {
+				if tc.Type == llm.ToolTypeResponsesCustomTool && tc.ResponseCustomToolCall != nil {
+					am.ToolCalls = append(am.ToolCalls, ampToolCall{
+						ID:        tc.ID,
+						Name:      tc.ResponseCustomToolCall.Name,
+						Arguments: tc.ResponseCustomToolCall.Input,
+					})
+					continue
+				}
+				am.ToolCalls = append(am.ToolCalls, ampToolCall{
+					ID:        tc.ID,
+					Name:      tc.Function.Name,
+					Arguments: tc.Function.Arguments,
+				})
+			}
+			conv = append(conv, am)
+		case "tool":
+			id := ""
+			if m.ToolCallID != nil {
+				id = *m.ToolCallID
+			}
+			conv = append(conv, ampMessage{
+				Role:       "tool",
+				ToolCallID: id,
+				Text:       extractMessageText(m),
+				IsError:    m.ToolCallIsError != nil && *m.ToolCallIsError,
+			})
+		}
+	}
+
+	if len(conv) == 0 {
+		return nil, errors.New("amp request requires at least one non-system message")
+	}
+
+	// Build Amp tool definitions: deferred=false + programmaticallyCallable=false avoids
+	// code_exec/tool_search wrappers and lets caller custom tools named "tool_search" run directly.
+	var tools []ToolDefinition
+	var toolNames []string
+	seenTools := make(map[string]struct{})
+	for _, t := range req.Tools {
+		name := ""
+		desc := ""
+		var schema map[string]any
+		switch {
+		case t.Type == llm.ToolTypeResponsesCustomTool && t.ResponseCustomTool != nil:
+			name = strings.TrimSpace(t.ResponseCustomTool.Name)
+			desc = t.ResponseCustomTool.Description
+			schema = map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"input": map[string]any{"type": "string"},
+				},
+			}
+		default:
+			name = strings.TrimSpace(t.Function.Name)
+			desc = t.Function.Description
+			if len(t.Function.Parameters) > 0 {
+				_ = json.Unmarshal(t.Function.Parameters, &schema)
+			}
+		}
+		if name == "" {
+			continue
+		}
+		if _, dup := seenTools[name]; dup {
+			continue
+		}
+		seenTools[name] = struct{}{}
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		if _, hasType := schema["type"]; !hasType {
+			schema["type"] = "object"
+		}
+		tools = append(tools, ToolDefinition{
+			Name:        name,
+			Description: desc,
+			InputSchema: schema,
+			Source:      map[string]any{"plugin": "axonhub"},
+			Meta: map[string]any{
+				"deferred":                 false,
+				"programmaticallyCallable": false,
+			},
+		})
+		toolNames = append(toolNames, name)
+	}
+
+	// Handle tool_choice semantics.
+	toolChoiceStr := ""
+	if req.ToolChoice != nil {
+		if req.ToolChoice.ToolChoice != nil {
+			toolChoiceStr = strings.TrimSpace(*req.ToolChoice.ToolChoice)
+		} else if req.ToolChoice.NamedToolChoice != nil && req.ToolChoice.NamedToolChoice.Function.Name != "" {
+			toolChoiceStr = "function:" + req.ToolChoice.NamedToolChoice.Function.Name
+		}
+	}
+	if strings.EqualFold(toolChoiceStr, "none") {
+		tools = nil
+		toolNames = nil
+	}
+
+	if req.ResponseFormat != nil && req.ResponseFormat.Type == "json_object" {
+		sysParts = append(sysParts, "You must respond with valid JSON only.")
+	} else if req.ResponseFormat != nil && req.ResponseFormat.Type == "json_schema" && len(req.ResponseFormat.JSONSchema) > 0 {
+		sysParts = append(sysParts, "You must respond with valid JSON matching this JSON schema:\n"+string(req.ResponseFormat.JSONSchema))
+	}
+
+	effort := normalizeReasoningEffort(req.ReasoningEffort)
+	stream := req.Stream != nil && *req.Stream
+
+	return &ampChatRequest{
+		Protocol:        "amp/thread_actor",
+		Model:           model,
+		ReasoningEffort: effort,
+		Temperature:     req.Temperature,
+		MaxTokens:       req.MaxTokens,
+		SystemPrompt:    strings.Join(sysParts, "\n\n"),
+		ToolChoice:      toolChoiceStr,
+		Tools:           tools,
+		ToolNames:       toolNames,
+		Messages:        conv,
+		Environment: ampLoggedEnv{
+			Hostname:         hostname,
+			WorkingDirectory: workspacePath,
+			ProjectDisplay:   projectDisplay,
+		},
+		Stream: stream,
+	}, nil
+}
+
+func normalizeReasoningEffort(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+func extractMessageText(m llm.Message) string {
+	txt, _ := extractMessageTextAndImages(m)
+	return txt
+}
+
+func extractMessageTextAndImages(m llm.Message) (string, []ampImage) {
+	if m.Content.Content != nil && *m.Content.Content != "" && len(m.Content.MultipleContent) == 0 {
+		return *m.Content.Content, nil
+	}
+	var parts []string
+	var imgs []ampImage
+	for _, p := range m.Content.MultipleContent {
+		switch p.Type {
+		case "text", "input_text", "output_text":
+			if p.Text != nil && *p.Text != "" {
+				parts = append(parts, *p.Text)
+			}
+		case "image_url":
+			if p.ImageURL != nil && p.ImageURL.URL != "" {
+				if img, ok := parseDataURLImage(p.ImageURL.URL); ok {
+					imgs = append(imgs, img)
+				} else {
+					imgs = append(imgs, ampImage{URL: p.ImageURL.URL})
+				}
+			}
+		}
+	}
+	if len(parts) == 0 && m.Content.Content != nil {
+		return *m.Content.Content, imgs
+	}
+	return strings.Join(parts, "\n"), imgs
+}
+
+func parseDataURLImage(raw string) (ampImage, bool) {
+	if !strings.HasPrefix(raw, "data:") {
+		return ampImage{}, false
+	}
+	rest := strings.TrimPrefix(raw, "data:")
+	meta, data, ok := strings.Cut(rest, ",")
+	if !ok || data == "" {
+		return ampImage{}, false
+	}
+	mediaType := "image/png"
+	if semi, _, hasSemi := strings.Cut(meta, ";"); hasSemi && semi != "" {
+		mediaType = semi
+	} else if meta != "" {
+		mediaType = meta
+	}
+	return ampImage{
+		MediaType: mediaType,
+		Data:      data,
+	}, true
+}
+
+func buildUserContentBlocks(m ampMessage) []map[string]any {
+	var blocks []map[string]any
+	if m.Text != "" {
+		blocks = append(blocks, map[string]any{
+			"type": "text",
+			"text": m.Text,
+		})
+	}
+	for _, img := range m.Images {
+		if img.Data != "" {
+			blocks = append(blocks, map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": img.MediaType,
+					"data":       img.Data,
+				},
+			})
+		} else if img.URL != "" {
+			blocks = append(blocks, map[string]any{
+				"type": "text",
+				"text": "[Image: " + img.URL + "]",
+			})
+		}
+	}
+	if len(blocks) == 0 {
+		blocks = append(blocks, map[string]any{"type": "text", "text": " "})
+	}
+	return blocks
+}
+
+// buildImportMessages converts prior conversation turns into Amp's native POST /import format.
+func buildImportMessages(msgs []ampMessage) ([]map[string]any, bool) {
+	if len(msgs) == 0 {
+		return nil, false
+	}
+	idMap := make(map[string]string)
+	normalizeID := func(orig string) string {
+		if orig == "" {
+			return NewToolUseID()
+		}
+		if mapped, ok := idMap[orig]; ok {
+			return mapped
+		}
+		if isValidAmpToolID(orig) {
+			idMap[orig] = orig
+			return orig
+		}
+		mapped := deterministicAmpToolID(orig)
+		idMap[orig] = mapped
+		return mapped
+	}
+
+	var out []map[string]any
+	var pendingToolResults []map[string]any
+	flushToolResults := func() {
+		if len(pendingToolResults) == 0 {
+			return
+		}
+		out = append(out, map[string]any{
+			"role":    "user",
+			"content": pendingToolResults,
+		})
+		pendingToolResults = nil
+	}
+
+	for _, m := range msgs {
+		switch m.Role {
+		case "user":
+			flushToolResults()
+			out = append(out, map[string]any{
+				"role":    "user",
+				"content": buildUserContentBlocks(m),
+			})
+		case "assistant":
+			flushToolResults()
+			var blocks []map[string]any
+			if m.Thinking != "" {
+				tb := map[string]any{
+					"type":     "thinking",
+					"thinking": m.Thinking,
+				}
+				if m.Signature != "" {
+					tb["signature"] = m.Signature
+				}
+				blocks = append(blocks, tb)
+			}
+			if m.Text != "" {
+				blocks = append(blocks, map[string]any{
+					"type": "text",
+					"text": m.Text,
+				})
+			}
+			for _, tc := range m.ToolCalls {
+				var inputObj any
+				if tc.Arguments != "" {
+					if err := json.Unmarshal([]byte(tc.Arguments), &inputObj); err != nil {
+						inputObj = map[string]any{"raw": tc.Arguments}
+					}
+				}
+				if inputObj == nil {
+					inputObj = map[string]any{}
+				}
+				blocks = append(blocks, map[string]any{
+					"type":  "tool_use",
+					"id":    normalizeID(tc.ID),
+					"name":  tc.Name,
+					"input": inputObj,
+				})
+			}
+			if len(blocks) == 0 {
+				blocks = append(blocks, map[string]any{"type": "text", "text": ""})
+			}
+			out = append(out, map[string]any{
+				"role":    "assistant",
+				"content": blocks,
+			})
+		case "tool":
+			run := map[string]any{
+				"status": "done",
+				"result": m.Text,
+			}
+			if m.IsError {
+				run = map[string]any{
+					"status": "error",
+					"error":  map[string]any{"message": m.Text},
+				}
+			}
+			pendingToolResults = append(pendingToolResults, map[string]any{
+				"type":      "tool_result",
+				"toolUseID": normalizeID(m.ToolCallID),
+				"run":       run,
+			})
+		}
+	}
+	flushToolResults()
+	return out, len(out) > 0
+}
+
+// formatHistoryFallback serializes prior conversation messages into a plain transcript
+// only if native POST /import fails unexpectedly.
+func formatHistoryFallback(msgs []ampMessage) string {
+	var b strings.Builder
+	b.WriteString("[Conversation History]\n")
+	for _, m := range msgs {
+		switch m.Role {
+		case "user":
+			b.WriteString("User: ")
+			b.WriteString(m.Text)
+			b.WriteString("\n")
+		case "assistant":
+			if m.Text != "" {
+				b.WriteString("Assistant: ")
+				b.WriteString(m.Text)
+				b.WriteString("\n")
+			}
+			for _, tc := range m.ToolCalls {
+				fmt.Fprintf(&b, "Assistant called tool %s(%s) [id=%s]\n", tc.Name, tc.Arguments, tc.ID)
+			}
+		case "tool":
+			fmt.Fprintf(&b, "Tool result [id=%s]: %s\n", m.ToolCallID, m.Text)
+		}
+	}
+	b.WriteString("[End History]\nContinue naturally as the assistant.")
+	return b.String()
+}
+
+func isValidAmpToolID(id string) bool {
+	if !strings.HasPrefix(id, "TU-") || len(id) != 25 {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func deterministicAmpToolID(orig string) string {
+	sum := sha256.Sum256([]byte("amp-tu:" + orig))
+	b := make([]byte, 22)
+	for i := 0; i < 22; i++ {
+		b[i] = base62Alphabet[int(sum[i])%len(base62Alphabet)]
+	}
+	return "TU-" + string(b)
+}
+
+func computeToolSignature(tools []ToolDefinition) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	names := make([]string, len(tools))
+	for i, t := range tools {
+		names[i] = t.Name
+	}
+	sort.Strings(names)
+	b, _ := json.Marshal(tools)
+	sum := sha256.Sum256(append([]byte(strings.Join(names, ",")), b...))
+	return fmt.Sprintf("%x", sum[:12])
+}
