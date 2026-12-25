@@ -513,6 +513,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		WorkingDirectory: wsPath,
 		ProjectDisplay:   projectDisplay,
 		RequestedModel:   chatReq.Model,
+		CustomToolNames:  chatReq.CustomToolNames,
 		Created:          created,
 	})
 

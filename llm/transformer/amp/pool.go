@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 )
@@ -226,7 +227,46 @@ func conversationKey(model, system, toolSig string, msgs []ampMessage) string {
 	h.Write([]byte{0})
 	h.Write([]byte(toolSig))
 	h.Write([]byte{0})
-	b, _ := json.Marshal(msgs)
+	// Canonicalize messages so multi-turn reuse matches even when clients strip
+	// thinking/signature blocks or reformat tool call JSON whitespace.
+	canonical := make([]ampMessage, len(msgs))
+	for i, m := range msgs {
+		cm := ampMessage{
+			Role:       m.Role,
+			Text:       m.Text,
+			Images:     m.Images,
+			ToolCallID: m.ToolCallID,
+			IsError:    m.IsError,
+		}
+		if len(m.ToolCalls) > 0 {
+			cm.ToolCalls = make([]ampToolCall, len(m.ToolCalls))
+			for j, tc := range m.ToolCalls {
+				cm.ToolCalls[j] = ampToolCall{
+					ID:        tc.ID,
+					Name:      tc.Name,
+					Arguments: canonicalizeJSONArgs(tc.Arguments),
+				}
+			}
+		}
+		canonical[i] = cm
+	}
+	b, _ := json.Marshal(canonical)
 	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func canonicalizeJSONArgs(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return trimmed
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
 }

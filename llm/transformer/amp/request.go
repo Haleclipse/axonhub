@@ -60,6 +60,7 @@ type ampChatRequest struct {
 	ToolChoice      string           `json:"tool_choice,omitempty"`
 	Tools           []ToolDefinition `json:"tools,omitempty"`
 	ToolNames       []string         `json:"tool_names,omitempty"`
+	CustomToolNames []string         `json:"custom_tool_names,omitempty"`
 	Messages        []ampMessage     `json:"messages"`
 	Environment     ampLoggedEnv     `json:"environment"`
 	Stream          bool             `json:"stream"`
@@ -112,10 +113,14 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 			}
 			for _, tc := range m.ToolCalls {
 				if tc.Type == llm.ToolTypeResponsesCustomTool && tc.ResponseCustomToolCall != nil {
+					callID := tc.ResponseCustomToolCall.CallID
+					if callID == "" {
+						callID = tc.ID
+					}
 					am.ToolCalls = append(am.ToolCalls, ampToolCall{
-						ID:        tc.ID,
+						ID:        callID,
 						Name:      tc.ResponseCustomToolCall.Name,
-						Arguments: tc.ResponseCustomToolCall.Input,
+						Arguments: wrapCustomToolInput(tc.ResponseCustomToolCall.Input),
 					})
 					continue
 				}
@@ -148,20 +153,24 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 	// code_exec/tool_search wrappers and lets caller custom tools named "tool_search" run directly.
 	var tools []ToolDefinition
 	var toolNames []string
+	var customToolNames []string
 	seenTools := make(map[string]struct{})
 	for _, t := range req.Tools {
 		name := ""
 		desc := ""
+		isCustom := false
 		var schema map[string]any
 		switch {
 		case t.Type == llm.ToolTypeResponsesCustomTool && t.ResponseCustomTool != nil:
+			isCustom = true
 			name = strings.TrimSpace(t.ResponseCustomTool.Name)
-			desc = t.ResponseCustomTool.Description
+			desc = buildCustomToolDescription(t.ResponseCustomTool)
 			schema = map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"input": map[string]any{"type": "string"},
 				},
+				"required": []string{"input"},
 			}
 		default:
 			name = strings.TrimSpace(t.Function.Name)
@@ -194,6 +203,9 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 			},
 		})
 		toolNames = append(toolNames, name)
+		if isCustom {
+			customToolNames = append(customToolNames, name)
+		}
 	}
 
 	// Handle tool_choice semantics.
@@ -208,6 +220,7 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 	if strings.EqualFold(toolChoiceStr, "none") {
 		tools = nil
 		toolNames = nil
+		customToolNames = nil
 	}
 
 	if req.ResponseFormat != nil && req.ResponseFormat.Type == "json_object" {
@@ -229,6 +242,7 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 		ToolChoice:      toolChoiceStr,
 		Tools:           tools,
 		ToolNames:       toolNames,
+		CustomToolNames: customToolNames,
 		Messages:        conv,
 		Environment: ampLoggedEnv{
 			Hostname:         hostname,
@@ -246,6 +260,56 @@ func normalizeReasoningEffort(raw string) string {
 	default:
 		return ""
 	}
+}
+
+func buildCustomToolDescription(ct *llm.ResponseCustomTool) string {
+	if ct == nil {
+		return ""
+	}
+	desc := strings.TrimSpace(ct.Description)
+	if ct.Format == nil || strings.TrimSpace(ct.Format.Definition) == "" {
+		return desc
+	}
+	var sb strings.Builder
+	if desc != "" {
+		sb.WriteString(desc)
+		sb.WriteString("\n\n")
+	}
+	sb.WriteString("Put the full freeform tool input string in the \"input\" field.")
+	if ct.Format.Syntax != "" {
+		sb.WriteString(" Input grammar (")
+		sb.WriteString(ct.Format.Syntax)
+		sb.WriteString("):\n")
+	} else {
+		sb.WriteString(" Input format:\n")
+	}
+	sb.WriteString(ct.Format.Definition)
+	return sb.String()
+}
+
+func wrapCustomToolInput(input string) string {
+	b, _ := json.Marshal(map[string]string{"input": input})
+	return string(b)
+}
+
+func unwrapCustomToolInput(rawJSON string) (string, error) {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return "", errors.New("custom tool call missing JSON input wrapper")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return "", fmt.Errorf("custom tool call arguments must be a JSON object: %w", err)
+	}
+	rawInput, ok := obj["input"]
+	if !ok {
+		return "", errors.New("custom tool call JSON object missing required \"input\" field")
+	}
+	var text string
+	if err := json.Unmarshal(rawInput, &text); err != nil {
+		return "", fmt.Errorf("custom tool call \"input\" field must be a string: %w", err)
+	}
+	return text, nil
 }
 
 func extractMessageText(m llm.Message) string {

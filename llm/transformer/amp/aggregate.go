@@ -71,6 +71,7 @@ func aggregateEventsWithMeta(defaultModel string, events []*httpclient.StreamEve
 		usage           *llm.Usage
 		finished        bool
 		ampMeta         *AmpResponseMeta
+		customTools     = make(map[string]struct{})
 		streamErr       error
 	)
 
@@ -106,6 +107,11 @@ func aggregateEventsWithMeta(defaultModel string, events []*httpclient.StreamEve
 				meta.Hostname = m.Hostname
 				meta.WorkingDirectory = m.WorkingDirectory
 				meta.ProjectDisplay = m.ProjectDisplay
+				for _, name := range m.CustomToolNames {
+					if name != "" {
+						customTools[name] = struct{}{}
+					}
+				}
 			}
 
 		case ampEventDelta:
@@ -208,6 +214,30 @@ func aggregateEventsWithMeta(defaultModel string, events []*httpclient.StreamEve
 		msg.ReasoningContent = lo.ToPtr(thinking.String())
 	}
 	for _, tc := range toolCalls {
+		if _, isCustom := customTools[tc.Function.Name]; isCustom {
+			inputText, err := unwrapCustomToolInput(tc.Function.Arguments)
+			if err != nil {
+				return nil, ampMeta, llm.ResponseMeta{}, &llm.ResponseError{
+					StatusCode: 502,
+					Detail: llm.ErrorDetail{
+						Message: err.Error(),
+						Type:    "upstream_error",
+						Code:    "invalid_custom_tool_input",
+					},
+				}
+			}
+			msg.ToolCalls = append(msg.ToolCalls, llm.ToolCall{
+				Index: tc.Index,
+				ID:    tc.ID,
+				Type:  llm.ToolTypeResponsesCustomTool,
+				ResponseCustomToolCall: &llm.ResponseCustomToolCall{
+					CallID: tc.ID,
+					Name:   tc.Function.Name,
+					Input:  inputText,
+				},
+			})
+			continue
+		}
 		if tc.Function.Arguments == "" {
 			tc.Function.Arguments = "{}"
 		}

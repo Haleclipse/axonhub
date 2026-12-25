@@ -35,15 +35,16 @@ const (
 )
 
 type ampMetaPayload struct {
-	ThreadID         string `json:"thread_id"`
-	ThreadURL        string `json:"thread_url"`
-	CostBreakdownURL string `json:"cost_breakdown_url"`
-	SessionMode      string `json:"session_mode"` // new | reused | imported
-	Hostname         string `json:"hostname"`
-	WorkingDirectory string `json:"working_directory"`
-	ProjectDisplay   string `json:"project_display"`
-	RequestedModel   string `json:"requested_model"`
-	Created          int64  `json:"created"`
+	ThreadID         string   `json:"thread_id"`
+	ThreadURL        string   `json:"thread_url"`
+	CostBreakdownURL string   `json:"cost_breakdown_url"`
+	SessionMode      string   `json:"session_mode"` // new | reused | imported
+	Hostname         string   `json:"hostname"`
+	WorkingDirectory string   `json:"working_directory"`
+	ProjectDisplay   string   `json:"project_display"`
+	RequestedModel   string   `json:"requested_model"`
+	CustomToolNames  []string `json:"custom_tool_names,omitempty"`
+	Created          int64    `json:"created"`
 }
 
 type ampDeltaPayload struct {
@@ -156,21 +157,35 @@ func mapStopReason(raw string) string {
 
 // ampEventStream converts raw Amp StreamEvents into unified *llm.Response stream chunks.
 type ampEventStream struct {
-	source   streams.Stream[*httpclient.StreamEvent]
-	model    string
-	id       string
-	created  int64
-	sentRole bool
-	queue    []*llm.Response
-	current  *llm.Response
-	err      error
+	source        streams.Stream[*httpclient.StreamEvent]
+	model         string
+	id            string
+	created       int64
+	sentRole      bool
+	customTools   map[string]struct{}
+	customBuffers map[int]*ampCustomToolBuffer
+	customOrder   []int
+	queue         []*llm.Response
+	current       *llm.Response
+	err           error
+}
+
+type ampCustomToolBuffer struct {
+	index   int
+	id      string
+	name    string
+	args    strings.Builder
+	opened  bool
+	flushed bool
 }
 
 func newAmpEventStream(model string, source streams.Stream[*httpclient.StreamEvent]) streams.Stream[*llm.Response] {
 	return &ampEventStream{
-		source:  source,
-		model:   model,
-		created: time.Now().Unix(),
+		source:        source,
+		model:         model,
+		created:       time.Now().Unix(),
+		customTools:   make(map[string]struct{}),
+		customBuffers: make(map[int]*ampCustomToolBuffer),
 	}
 }
 
@@ -243,12 +258,20 @@ func (s *ampEventStream) handleEvent(ev *httpclient.StreamEvent) error {
 			if m.Created > 0 {
 				s.created = m.Created
 			}
+			for _, name := range m.CustomToolNames {
+				if name != "" {
+					s.customTools[name] = struct{}{}
+				}
+			}
 		}
 
 	case ampEventDelta:
 		var d ampDeltaPayload
 		if json.Unmarshal(ev.Data, &d) != nil {
 			return nil
+		}
+		if err := s.flushCustomTools(-1); err != nil {
+			return err
 		}
 		delta := &llm.Message{}
 		hasField := false
@@ -273,6 +296,33 @@ func (s *ampEventStream) handleEvent(ev *httpclient.StreamEvent) error {
 		if json.Unmarshal(ev.Data, &tc) != nil {
 			return nil
 		}
+		if err := s.flushCustomTools(tc.Index); err != nil {
+			return err
+		}
+		buf, trackedCustom := s.customBuffers[tc.Index]
+		_, isCustomName := s.customTools[tc.Name]
+		if trackedCustom || isCustomName {
+			if !trackedCustom {
+				buf = &ampCustomToolBuffer{
+					index: tc.Index,
+					id:    tc.ID,
+					name:  tc.Name,
+				}
+				s.customBuffers[tc.Index] = buf
+				s.customOrder = append(s.customOrder, tc.Index)
+			} else {
+				if tc.ID != "" {
+					buf.id = tc.ID
+				}
+				if tc.Name != "" {
+					buf.name = tc.Name
+				}
+			}
+			if tc.Arguments != "" {
+				buf.args.WriteString(tc.Arguments)
+			}
+			return nil
+		}
 		call := llm.ToolCall{
 			Index: tc.Index,
 			ID:    tc.ID,
@@ -288,6 +338,9 @@ func (s *ampEventStream) handleEvent(ev *httpclient.StreamEvent) error {
 		var f ampFinishPayload
 		if json.Unmarshal(ev.Data, &f) != nil {
 			return nil
+		}
+		if err := s.flushCustomTools(-1); err != nil {
+			return err
 		}
 		if f.UpstreamModel != "" {
 			s.model = f.UpstreamModel
@@ -309,6 +362,57 @@ func (s *ampEventStream) handleEvent(ev *httpclient.StreamEvent) error {
 				Type:    "upstream_error",
 				Code:    e.Code,
 			},
+		}
+	}
+	return nil
+}
+
+func (s *ampEventStream) flushCustomTools(exceptIndex int) error {
+	for _, idx := range s.customOrder {
+		if idx == exceptIndex {
+			continue
+		}
+		buf := s.customBuffers[idx]
+		if buf == nil || buf.flushed {
+			continue
+		}
+		buf.flushed = true
+		inputText, err := unwrapCustomToolInput(buf.args.String())
+		if err != nil {
+			return &llm.ResponseError{
+				StatusCode: 502,
+				Detail: llm.ErrorDetail{
+					Message: err.Error(),
+					Type:    "upstream_error",
+					Code:    "invalid_custom_tool_input",
+				},
+			}
+		}
+		// Emit opening chunk with empty Input followed by payload chunk so
+		// openai/responses inbound opens output_item.added without doubling Input.
+		openCall := llm.ToolCall{
+			Index: buf.index,
+			ID:    buf.id,
+			Type:  llm.ToolTypeResponsesCustomTool,
+			ResponseCustomToolCall: &llm.ResponseCustomToolCall{
+				CallID: buf.id,
+				Name:   buf.name,
+				Input:  "",
+			},
+		}
+		s.pushChunk(&llm.Message{ToolCalls: []llm.ToolCall{openCall}}, nil, nil)
+		if inputText != "" {
+			deltaCall := llm.ToolCall{
+				Index: buf.index,
+				ID:    buf.id,
+				Type:  llm.ToolTypeResponsesCustomTool,
+				ResponseCustomToolCall: &llm.ResponseCustomToolCall{
+					CallID: buf.id,
+					Name:   buf.name,
+					Input:  inputText,
+				},
+			}
+			s.pushChunk(&llm.Message{ToolCalls: []llm.ToolCall{deltaCall}}, nil, nil)
 		}
 	}
 	return nil

@@ -28,6 +28,8 @@ import (
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/oauth"
+	"github.com/looplj/axonhub/llm/streams"
+	"github.com/looplj/axonhub/llm/transformer/openai/responses"
 )
 
 func makeTestJWT(exp time.Time) string {
@@ -417,6 +419,202 @@ func TestOutboundTransformer_StreamAndNonStreamEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Hello Amp", *clientResp.Choices[0].Message.Content.Content)
 	require.Equal(t, "hmm", *clientResp.Choices[0].Message.ReasoningContent)
+}
+
+func TestResponsesAPI_CustomToolStreamAndPoolReuse(t *testing.T) {
+	ctx := context.Background()
+	in := responses.NewInboundTransformer()
+	tokens, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     DefaultBaseURL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test_key"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	out, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:       DefaultBaseURL,
+		Hostname:      DefaultHostname,
+		WorkspaceBase: DefaultWorkspaceBase,
+		TokenProvider: tokens,
+	})
+	require.NoError(t, err)
+
+	reqBody := `{
+		"model": "openai/gpt-6.3-astra",
+		"instructions": "Be concise.",
+		"reasoning": {"effort": "high"},
+		"stream": true,
+		"input": [{"type": "message", "role": "user", "content": "patch foo.go"}],
+		"tools": [
+			{
+				"type": "custom",
+				"name": "apply_patch",
+				"description": "Apply a patch",
+				"format": {"type": "grammar", "syntax": "lark", "definition": "start: /patch/"}
+			},
+			{
+				"type": "function",
+				"name": "tool_search",
+				"description": "Search repo",
+				"parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+			}
+		]
+	}`
+
+	llmReq, err := in.TransformRequest(ctx, &httpclient.Request{
+		Headers: http.Header{"Content-Type": {"application/json"}},
+		Body:    []byte(reqBody),
+	})
+	require.NoError(t, err)
+
+	httpReq, err := out.TransformRequest(ctx, llmReq)
+	require.NoError(t, err)
+
+	var ampReq ampChatRequest
+	require.NoError(t, json.Unmarshal(httpReq.Body, &ampReq))
+	require.Equal(t, "high", ampReq.ReasoningEffort)
+	require.Equal(t, []string{"apply_patch", "tool_search"}, ampReq.ToolNames)
+	require.Equal(t, []string{"apply_patch"}, ampReq.CustomToolNames)
+	require.Contains(t, ampReq.Tools[0].Description, "start: /patch/")
+	require.Equal(t, []any{"input"}, ampReq.Tools[0].InputSchema["required"])
+
+	patchPayload := "*** Begin Patch\n+hello\n*** End Patch"
+	rawEvents := []*httpclient.StreamEvent{
+		makeAmpStreamEvent(ampEventMeta, ampMetaPayload{
+			ThreadID:        "T-resp-test-1",
+			RequestedModel:  "openai/gpt-6.3-astra",
+			CustomToolNames: []string{"apply_patch"},
+			Created:         1700000000,
+		}),
+		makeAmpStreamEvent(ampEventToolCall, ampToolCallPayload{Index: 0, ID: "call_patch_1", Name: "apply_patch", Arguments: ""}),
+		makeAmpStreamEvent(ampEventToolCall, ampToolCallPayload{Index: 0, ID: "call_patch_1", Name: "apply_patch", Arguments: `{"input":"*** Begin Patch\n`}),
+		makeAmpStreamEvent(ampEventToolCall, ampToolCallPayload{Index: 0, ID: "call_patch_1", Name: "apply_patch", Arguments: `+hello\n*** End Patch"}`}),
+		makeAmpStreamEvent(ampEventToolCall, ampToolCallPayload{Index: 1, ID: "call_search_2", Name: "tool_search", Arguments: `{"q":"auth"}`}),
+		makeAmpStreamEvent(ampEventFinish, ampFinishPayload{
+			MessageID:     "M-1",
+			UpstreamModel: "openai/gpt-6.3-astra",
+			RawUpstream:   "gpt-6.3-astra",
+			StopReason:    "tool_calls",
+			Usage:         &Usage{InputTokens: 40, OutputTokens: 20},
+		}),
+		makeAmpStreamEvent(ampEventDone, map[string]any{}),
+	}
+
+	// 1) Verify Responses SSE stream emits custom_tool_call without doubling Input, followed by function_call.
+	llmStream, err := out.TransformStream(ctx, httpReq, streams.SliceStream(rawEvents))
+	require.NoError(t, err)
+	respStream, err := in.TransformStream(ctx, llmStream)
+	require.NoError(t, err)
+
+	var (
+		customDeltaBuf strings.Builder
+		customDoneIn   string
+		customDoneSeen bool
+		fnDoneArgs     string
+		fnDoneSeen     bool
+	)
+	for respStream.Next() {
+		ev := respStream.Current()
+		var parsed map[string]any
+		_ = json.Unmarshal(ev.Data, &parsed)
+		switch ev.Type {
+		case "response.custom_tool_call_input.delta":
+			if d, ok := parsed["delta"].(string); ok {
+				customDeltaBuf.WriteString(d)
+			}
+		case "response.custom_tool_call_input.done":
+			customDoneSeen = true
+			customDoneIn, _ = parsed["input"].(string)
+		case "response.output_item.done":
+			if item, ok := parsed["item"].(map[string]any); ok && item["type"] == "function_call" {
+				fnDoneSeen = true
+				fnDoneArgs, _ = item["arguments"].(string)
+			}
+		}
+	}
+	require.NoError(t, respStream.Err())
+	require.True(t, customDoneSeen)
+	require.Equal(t, patchPayload, customDeltaBuf.String())
+	require.Equal(t, patchPayload, customDoneIn)
+	require.True(t, fnDoneSeen)
+	require.Equal(t, `{"q":"auth"}`, fnDoneArgs)
+
+	// 2) Verify non-streaming Responses output contains custom_tool_call + function_call.
+	aggBody, _, err := out.AggregateStreamChunks(ctx, httpReq, rawEvents)
+	require.NoError(t, err)
+	llmResp, err := out.TransformResponse(ctx, &httpclient.Response{Body: aggBody})
+	require.NoError(t, err)
+	httpResp, err := in.TransformResponse(ctx, llmResp)
+	require.NoError(t, err)
+
+	var respJSON struct {
+		Output []struct {
+			Type      string `json:"type"`
+			CallID    string `json:"call_id"`
+			Name      string `json:"name"`
+			Input     string `json:"input"`
+			Arguments string `json:"arguments"`
+		} `json:"output"`
+	}
+	require.NoError(t, json.Unmarshal(httpResp.Body, &respJSON))
+	require.Len(t, respJSON.Output, 2)
+	require.Equal(t, "custom_tool_call", respJSON.Output[0].Type)
+	require.Equal(t, "apply_patch", respJSON.Output[0].Name)
+	require.Equal(t, patchPayload, respJSON.Output[0].Input)
+	require.Equal(t, "function_call", respJSON.Output[1].Type)
+	require.Equal(t, "tool_search", respJSON.Output[1].Name)
+	require.Equal(t, `{"q":"auth"}`, respJSON.Output[1].Arguments)
+
+	// 3) Verify Turn 2 Responses replay with custom_tool_call + custom_tool_call_output matches ThreadPool prefix
+	// even when thinking/signature is omitted and function_call JSON has extra whitespace.
+	turn1Conv := append(append([]ampMessage{}, ampReq.Messages...), ampMessage{
+		Role:      "assistant",
+		Thinking:  "internal thoughts stripped on replay",
+		Signature: "sig_1",
+		ToolCalls: []ampToolCall{
+			{ID: "call_patch_1", Name: "apply_patch", Arguments: wrapCustomToolInput(patchPayload)},
+			{ID: "call_search_2", Name: "tool_search", Arguments: `{"q":"auth"}`},
+		},
+	})
+	toolSig := computeToolSignature(ampReq.Tools)
+	key1 := conversationKey(ampReq.Model, ampReq.SystemPrompt, toolSig, turn1Conv)
+
+	turn2Body := `{
+		"model": "openai/gpt-6.3-astra",
+		"instructions": "Be concise.",
+		"input": [
+			{"type": "message", "role": "user", "content": "patch foo.go"},
+			{"type": "custom_tool_call", "call_id": "call_patch_1", "name": "apply_patch", "input": "*** Begin Patch\n+hello\n*** End Patch"},
+			{"type": "function_call", "call_id": "call_search_2", "name": "tool_search", "arguments": "{ \"q\": \"auth\" }"},
+			{"type": "custom_tool_call_output", "call_id": "call_patch_1", "output": "patched ok"},
+			{"type": "function_call_output", "call_id": "call_search_2", "output": "found auth.go"}
+		],
+		"tools": [
+			{
+				"type": "custom",
+				"name": "apply_patch",
+				"description": "Apply a patch",
+				"format": {"type": "grammar", "syntax": "lark", "definition": "start: /patch/"}
+			},
+			{
+				"type": "function",
+				"name": "tool_search",
+				"description": "Search repo",
+				"parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+			}
+		]
+	}`
+	turn2LLMReq, err := in.TransformRequest(ctx, &httpclient.Request{
+		Headers: http.Header{"Content-Type": {"application/json"}},
+		Body:    []byte(turn2Body),
+	})
+	require.NoError(t, err)
+	turn2HTTPReq, err := out.TransformRequest(ctx, turn2LLMReq)
+	require.NoError(t, err)
+	var turn2AmpReq ampChatRequest
+	require.NoError(t, json.Unmarshal(turn2HTTPReq.Body, &turn2AmpReq))
+
+	key2Prefix := conversationKey(turn2AmpReq.Model, turn2AmpReq.SystemPrompt, computeToolSignature(turn2AmpReq.Tools), turn2AmpReq.Messages[:2])
+	require.Equal(t, key1, key2Prefix, "Turn 2 Responses replay must match Turn 1 pool prefix")
 }
 
 func mustJSON(v any) []byte {
