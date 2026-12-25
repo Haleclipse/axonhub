@@ -757,29 +757,40 @@ func (s *ThreadSession) Reauthorize(ctx context.Context, wsToken string) error {
 }
 
 // DrainStaleEvents consumes any buffered server events sitting in eventsCh prior to dispatching a
-// new turn on a reused or re-attached session, acknowledging stale tool leases in ackToolIDs.
-func (s *ThreadSession) DrainStaleEvents(ctx context.Context, ackToolIDs map[string]struct{}) {
+// new turn. Don't submit results for a lease revoked while the thread was pooled.
+func (s *ThreadSession) DrainStaleEvents(ctx context.Context, ackToolIDs map[string]struct{}) error {
 	if s == nil {
-		return
+		return nil
 	}
 	for {
 		select {
 		case ev, ok := <-s.eventsCh:
 			if !ok {
-				return
+				return nil
 			}
-			if ev.Type == "tool_lease" && len(ackToolIDs) > 0 {
+			if len(ackToolIDs) == 0 {
+				continue
+			}
+			switch ev.Type {
+			case "executor_tool_lease_revoked":
+				var rev leaseRevocation
+				if json.Unmarshal(ev.Raw, &rev) == nil {
+					if _, match := ackToolIDs[rev.ToolCallID]; match {
+						return rev.err()
+					}
+				}
+			case "tool_lease":
 				var tl ToolLeaseEvent
-				if json.Unmarshal(ev.Raw, &tl) == nil && tl.ToolCallID != "" {
+				if json.Unmarshal(ev.Raw, &tl) == nil {
 					if _, match := ackToolIDs[tl.ToolCallID]; match {
-						ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-						_ = s.AckToolLease(ackCtx, tl.ToolCallID)
-						cancel()
+						if err := s.AckToolLease(ctx, tl.ToolCallID); err != nil {
+							return err
+						}
 					}
 				}
 			}
 		default:
-			return
+			return nil
 		}
 	}
 }
@@ -821,10 +832,15 @@ func (s *ThreadSession) AppendUserMessage(ctx context.Context, content []map[str
 
 // AckToolLease synchronously acknowledges a tool_lease to the threadActor.
 func (s *ThreadSession) AckToolLease(ctx context.Context, toolCallID string) error {
-	_, err := s.Request(ctx, "executor_tool_lease_ack", map[string]any{
+	ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.Request(ackCtx, "executor_tool_lease_ack", map[string]any{
 		"toolCallId": toolCallID,
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("amp acknowledge tool lease %q: %w", toolCallID, err)
+	}
+	return nil
 }
 
 // SendToolResult sends an executor_tool_result back to a paused tool-calling threadActor.
@@ -900,39 +916,65 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 	blocks := make(map[int]*blockState)
 	var tools turnTools
 
-	var (
-		res            TurnResult
-		gotFinalMsg    bool
-		gotToolUse     bool
-		leaseWaitTimer *time.Timer
-		leaseWaitCh    <-chan time.Time
-	)
-
-	stopLeaseTimer := func() {
-		if leaseWaitTimer != nil {
-			leaseWaitTimer.Stop()
-			leaseWaitTimer = nil
-			leaseWaitCh = nil
-		}
+	var res TurnResult
+	var gotFinalMsg, gotToolUse, sentText, sentThinking bool
+	var wait turnWait
+	defer wait.stop()
+	var ignored map[string]struct{}
+	if cb != nil {
+		ignored = cb.IgnoreToolIDs
 	}
-	defer stopLeaseTimer()
 
+	// A lease can precede the first assistant event. It cannot select the
+	// message for this turn, nor supply arguments for a different message.
+	matchesMessage := func(id string) bool {
+		if id == "" {
+			return true
+		}
+		if res.MessageID != "" {
+			return res.MessageID == id
+		}
+		res.MessageID = id
+		for toolID, lease := range tools.leases {
+			if lease.MessageID != "" && lease.MessageID != id {
+				delete(tools.leases, toolID)
+			}
+		}
+		if len(tools.leases) == 0 && !gotToolUse {
+			wait.stop()
+		}
+		return true
+	}
+
+	hasTools := func() bool { return gotToolUse || (!gotFinalMsg && len(tools.leases) > 0) }
 	finish := func() (*TurnResult, error) {
-		if gotToolUse {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if hasTools() {
 			if res.StopReason == "cancelled" || res.StopReason == "length" {
 				return nil, fmt.Errorf("amp tool turn interrupted: %s", res.StopReason)
 			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			for _, block := range blocks {
-				if block.typ == "tool_use" && block.toolID == "" {
-					return nil, errors.New("amp tool block ended without an ID")
+			if !gotFinalMsg {
+				for id := range tools.leases {
+					if _, ok := tools.byID[id]; !ok {
+						return nil, fmt.Errorf("amp lease %q ended without a complete tool identity", id)
+					}
+				}
+				for _, block := range blocks {
+					if block.typ == "tool_use" && block.toolID == "" {
+						return nil, errors.New("amp tool block ended without an ID")
+					}
 				}
 			}
-			calls, err := tools.commit(cb)
+			calls, err := tools.commit(ctx, cb)
 			if err != nil {
 				return nil, err
+			}
+			for _, call := range calls {
+				if lease, ok := tools.leases[call.ID]; ok {
+					res.Leases = append(res.Leases, lease)
+				}
 			}
 			res.ToolCalls = calls
 			res.StopReason = "tool_calls"
@@ -972,6 +1014,9 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 	}
 
 	for {
+		if wait.draining && wait.remaining == 0 {
+			return finish()
+		}
 		select {
 		case <-ctx.Done():
 			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -979,14 +1024,17 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 			cancel()
 			return nil, ctx.Err()
 
-		case <-leaseWaitCh:
-			return finish()
+		case <-wait.deadline:
+			wait.drain(s.eventsCh)
 
 		case ev, ok := <-s.eventsCh:
+			if wait.draining {
+				wait.remaining--
+			}
 			if !ok {
 				// A closed socket is not a terminal tool event. In particular it
 				// must not turn an unfinished call into a successful tool turn.
-				if !gotToolUse {
+				if !hasTools() {
 					result, err := finish()
 					if err != nil || gotFinalMsg || result.Text != "" {
 						return result, err
@@ -1004,11 +1052,18 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if err := json.Unmarshal(ev.Raw, &d); err != nil {
 					continue
 				}
-				if d.ParentToolCallID != "" {
+				if d.ParentToolCallID != "" || (d.Role != "" && d.Role != "assistant") || replayedTools(d.Blocks, ignored) || !matchesMessage(d.MessageID) {
 					continue
 				}
-				if d.MessageID != "" {
-					res.MessageID = d.MessageID
+				if d.State == "error" && hasTools() {
+					return nil, errors.New("amp tool generation failed")
+				}
+				if d.State == "aborted" || d.State == "cancelled" {
+					res.StopReason = "cancelled"
+					return finish()
+				}
+				if gotFinalMsg {
+					continue
 				}
 				if d.Usage != nil {
 					res.Usage = d.Usage
@@ -1018,6 +1073,9 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					mode = "append"
 				}
 				for offset, blk := range d.Blocks {
+					if _, skip := ignored[blk.ID]; skip && blk.Type == "tool_use" {
+						continue
+					}
 					idx := d.BlockIndex + offset
 					cur, exists := blocks[idx]
 					if !exists {
@@ -1043,6 +1101,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 							cur.text += blk.Text
 						}
 						if delta != "" && cb != nil && cb.OnTextDelta != nil {
+							sentText = true
 							cb.OnTextDelta(delta)
 						}
 
@@ -1069,6 +1128,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 							}
 						}
 						if delta != "" && cb != nil && cb.OnThinkingDelta != nil {
+							sentThinking = true
 							cb.OnThinkingDelta(delta)
 						}
 
@@ -1082,7 +1142,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 							cur.toolName = blk.Name
 						}
 						var input json.RawMessage
-						if !gotFinalMsg && blk.Complete != nil && *blk.Complete {
+						if blk.Complete != nil && *blk.Complete {
 							input = blk.Input
 						}
 						tools.observe(cur.toolID, cur.toolName, input)
@@ -1091,9 +1151,10 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if d.State == "tool_use" {
 					gotToolUse = true
 				}
-				if d.State == "aborted" || d.State == "cancelled" {
-					res.StopReason = "cancelled"
-					return finish()
+				if hasTools() && (d.State == "tool_use" || d.State == "complete") {
+					wait.start(leaseWait)
+				} else if len(tools.leases) > 0 && (len(d.Blocks) > 0 || d.State == "generating") {
+					wait.start(generationSilence)
 				}
 
 			case "message_added", "message_updated":
@@ -1101,39 +1162,33 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if err := json.Unmarshal(ev.Raw, &me); err != nil {
 					continue
 				}
-				if me.ParentToolUseID != "" || me.Message.Role != "assistant" {
+				if me.ParentToolUseID != "" || me.Message.ParentToolUseID != "" || me.Message.Role != "assistant" {
 					continue
 				}
-				// Guard against replayed historical assistant tool_use messages after a reconnect/resume.
-				if cb != nil && len(cb.IgnoreToolIDs) > 0 {
-					msgToolCount := 0
-					ignoredCount := 0
-					for _, b := range me.Message.Content {
-						if b.Type == "tool_use" && b.ID != "" {
-							msgToolCount++
-							if _, ignore := cb.IgnoreToolIDs[b.ID]; ignore {
-								ignoredCount++
-							}
-						}
-					}
-					if msgToolCount > 0 && ignoredCount == msgToolCount {
-						continue
-					}
-				}
 				state := me.Message.State
-				if state != nil && (state.Type == "cancelled" || state.Type == "aborted") {
+				if state == nil || replayedTools(me.Message.Content, ignored) || !matchesMessage(me.Message.MessageID) {
+					continue
+				}
+				if state.Type == "cancelled" || state.Type == "aborted" {
 					res.StopReason = "cancelled"
 					return finish()
 				}
-				// message_updated can also be a generating snapshot, including
-				// a syntactically valid but provisional input object.
-				if state == nil || (state.Type != "complete" && state.Type != "tool_use" && state.StopReason != "tool_use") {
+				if state.Type != "complete" && state.Type != "tool_use" && state.StopReason != "tool_use" {
+					if !gotFinalMsg && len(tools.leases) > 0 && (state.Type == "generating" || state.Type == "streaming") {
+						wait.start(generationSilence)
+					}
 					continue
 				}
-				gotFinalMsg = true
-				if me.Message.MessageID != "" {
-					res.MessageID = me.Message.MessageID
+				if err := tools.snapshot(me.Message.Content, ignored); err != nil {
+					return nil, err
 				}
+				firstFinal := !gotFinalMsg
+				gotFinalMsg = true
+				gotToolUse = len(tools.calls) > 0
+				if !gotToolUse && (state.Type == "tool_use" || state.StopReason == "tool_use") {
+					return nil, errors.New("amp tool turn ended without a tool identity")
+				}
+				res.StopReason = "stop"
 				if me.Message.Usage != nil {
 					res.Usage = me.Message.Usage
 				}
@@ -1150,51 +1205,31 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 						if b.Signature != "" {
 							res.Signature = b.Signature
 						}
-					case "tool_use":
-						gotToolUse = true
-						if b.ID == "" {
-							return nil, errors.New("amp final tool call has no ID")
-						}
-						input := b.Input
-						if b.Complete != nil && !*b.Complete {
-							input = nil
-						}
-						tools.observe(b.ID, b.Name, input)
 					}
 				}
 				if textBuf.Len() > 0 {
-					if res.Text == "" && len(blocks) == 0 && cb != nil && cb.OnTextDelta != nil {
+					if res.Text == "" && !sentText && cb != nil && cb.OnTextDelta != nil {
 						cb.OnTextDelta(textBuf.String())
 					}
 					res.Text = textBuf.String()
 				}
 				if thinkBuf.Len() > 0 {
-					if res.Thinking == "" && len(blocks) == 0 && cb != nil && cb.OnThinkingDelta != nil {
+					if res.Thinking == "" && !sentThinking && cb != nil && cb.OnThinkingDelta != nil {
 						cb.OnThinkingDelta(thinkBuf.String())
 					}
 					res.Thinking = thinkBuf.String()
 				}
-				if state.StopReason != "" {
-					switch state.StopReason {
-					case "tool_use":
-						res.StopReason = "tool_calls"
-					case "max_tokens":
-						res.StopReason = "length"
-					default:
-						res.StopReason = "stop"
-					}
-				}
-
-				if gotToolUse {
-					if tools.ready() {
-						return finish()
-					}
-					if leaseWaitTimer == nil {
-						leaseWaitTimer = time.NewTimer(1500 * time.Millisecond)
-						leaseWaitCh = leaseWaitTimer.C
-					}
-				} else if state.Type == "complete" {
+				if state.StopReason == "max_tokens" {
+					res.StopReason = "length"
 					return finish()
+				}
+				if !gotToolUse {
+					return finish()
+				}
+				if tools.ready() {
+					wait.drain(s.eventsCh)
+				} else if firstFinal {
+					wait.start(leaseWait)
 				}
 
 			case "tool_lease":
@@ -1206,41 +1241,51 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					continue
 				}
 				// Ignore stale replayed tool_lease for tool calls we already submitted results for.
-				if cb != nil && len(cb.IgnoreToolIDs) > 0 {
-					if _, ignore := cb.IgnoreToolIDs[tl.ToolCallID]; ignore {
-						ackCtx, ackCancel := context.WithTimeout(ctx, 5*time.Second)
-						_ = s.AckToolLease(ackCtx, tl.ToolCallID)
-						ackCancel()
-						continue
+				if _, ignore := ignored[tl.ToolCallID]; ignore {
+					if err := s.AckToolLease(ctx, tl.ToolCallID); err != nil {
+						slog.Warn("amp replayed lease acknowledgement failed", "error", err)
 					}
+					continue
 				}
 				if tl.MessageID != "" && res.MessageID != "" && tl.MessageID != res.MessageID {
 					continue
 				}
-				res.Leases = append(res.Leases, tl)
+				if _, present := tools.byID[tl.ToolCallID]; gotFinalMsg && !present {
+					continue
+				}
+				// Re-ack duplicates, but never use an unacknowledged lease as input.
+				if err := s.AckToolLease(ctx, tl.ToolCallID); err != nil {
+					return nil, err
+				}
 				tools.lease(tl)
-				gotToolUse = true
-
-				// Acknowledge synchronously before yielding tool_calls to avoid racing with SendToolResult.
-				ackCtx, ackCancel := context.WithTimeout(ctx, 5*time.Second)
-				_ = s.AckToolLease(ackCtx, tl.ToolCallID)
-				ackCancel()
-
 				if gotFinalMsg && tools.ready() {
-					return finish()
+					wait.drain(s.eventsCh)
+				} else if !gotFinalMsg && wait.deadline == nil && !wait.draining {
+					wait.start(generationSilence)
 				}
-				if leaseWaitTimer == nil {
-					leaseWaitTimer = time.NewTimer(1500 * time.Millisecond)
-					leaseWaitCh = leaseWaitTimer.C
+
+			case "executor_tool_lease_revoked":
+				var rev leaseRevocation
+				if json.Unmarshal(ev.Raw, &rev) != nil || rev.ToolCallID == "" {
+					continue
 				}
+				_, called := tools.byID[rev.ToolCallID]
+				_, leased := tools.leases[rev.ToolCallID]
+				if called || (leased && !gotFinalMsg) {
+					return nil, rev.err()
+				}
+				delete(tools.leases, rev.ToolCallID)
 
 			case "agent_state":
 				var as AgentStateEvent
 				if err := json.Unmarshal(ev.Raw, &as); err != nil {
 					continue
 				}
-				if as.State == "idle" && gotFinalMsg {
-					return finish()
+				if as.MessageID != "" && res.MessageID != "" && as.MessageID != res.MessageID {
+					continue
+				}
+				if as.State == "idle" && (gotFinalMsg || hasTools()) {
+					wait.drain(s.eventsCh)
 				}
 
 			case "error_set":

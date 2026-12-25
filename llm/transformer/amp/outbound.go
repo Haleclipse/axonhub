@@ -371,6 +371,10 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				reattachedSess, rerr := attachAndBootstrapSession(
 					ctx, client, pt.threadID, ta, &chatReq, hostname, wsPath, projectDisplay, pt.pendingToolIDs,
 				)
+				if errors.Is(rerr, errLeaseRevoked) {
+					pt.mu.Unlock()
+					return nil, rerr
+				}
 				if rerr == nil {
 					pt.session = reattachedSess
 					sessionMode = "reattached"
@@ -464,7 +468,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			return nil, fmt.Errorf("amp client_resume failed: %w", err)
 		}
 		if importedHistory {
-			sess.DrainStaleEvents(ctx, nil)
+			_ = sess.DrainStaleEvents(ctx, nil)
 		}
 		if chatReq.Temperature != nil {
 			_ = sess.UpdateThreadSettings(ctx, map[string]any{
@@ -513,7 +517,9 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			}
 
 			dispatchReusedOnce := func() error {
-				pt.session.DrainStaleEvents(ctx, submittedToolIDs)
+				if err := pt.session.DrainStaleEvents(ctx, pt.pendingToolIDs); err != nil {
+					return err
+				}
 				if len(matchingTools) > 0 {
 					for _, tm := range matchingTools {
 						if err := pt.session.SendToolResult(ctx, tm.ToolCallID, tm.Text, tm.IsError); err != nil {
@@ -539,7 +545,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			}
 
 			err := dispatchReusedOnce()
-			if err != nil && !reattachedThisTurn && pt.threadID != "" && ctx.Err() == nil {
+			if err != nil && !errors.Is(err, errLeaseRevoked) && !reattachedThisTurn && pt.threadID != "" && ctx.Err() == nil {
 				oldSess := pt.session
 				pt.session = nil
 				if oldSess != nil {
@@ -553,6 +559,8 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 					sessionMode = "reattached"
 					reattachedThisTurn = true
 					err = dispatchReusedOnce()
+				} else if errors.Is(rerr, errLeaseRevoked) {
+					return rerr
 				}
 			}
 			if err == nil {
@@ -601,7 +609,16 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	}
 
 	ch := make(chan *httpclient.StreamEvent, 128)
+	finishRead := make(chan struct{})
 	streamCtx, streamCancel := context.WithCancel(ctx)
+	send := func(event *httpclient.StreamEvent) bool {
+		select {
+		case ch <- event:
+			return true
+		case <-streamCtx.Done():
+			return false
+		}
+	}
 
 	ch <- makeAmpStreamEvent(ampEventMeta, ampMetaPayload{
 		ThreadID:         threadID,
@@ -617,6 +634,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	})
 
 	go func() {
+		owned := true
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("amp turn streaming goroutine panic", "thread_id", threadID, "panic", r)
@@ -625,53 +643,64 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				default:
 				}
 			}
+			if owned {
+				sess := pt.session
+				pt.session = nil
+				pt.mu.Unlock()
+				_ = sess.Close()
+			}
 			close(ch)
 		}()
 
 		turn, err := pt.session.WaitTurn(streamCtx, &StreamCallbacks{
 			OnTextDelta: func(text string) {
-				select {
-				case ch <- makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Text: text}):
-				case <-streamCtx.Done():
-				}
+				send(makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Text: text}))
 			},
 			OnThinkingDelta: func(thinking string) {
-				select {
-				case ch <- makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Thinking: thinking}):
-				case <-streamCtx.Done():
-				}
+				send(makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Thinking: thinking}))
 			},
 			OnSignature: func(sig string) {
-				select {
-				case ch <- makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Signature: sig}):
-				case <-streamCtx.Done():
-				}
+				send(makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Signature: sig}))
 			},
 			OnToolCallDelta: func(index int, id, name, argsDelta string) {
-				select {
-				case ch <- makeAmpStreamEvent(ampEventToolCall, ampToolCallPayload{
+				send(makeAmpStreamEvent(ampEventToolCall, ampToolCallPayload{
 					Index:     index,
 					ID:        id,
 					Name:      name,
 					Arguments: argsDelta,
-				}):
-				case <-streamCtx.Done():
-				}
+				}))
 			},
 			IgnoreToolIDs: submittedToolIDs,
 		})
+		if streamCtx.Err() != nil {
+			return
+		}
 		if err != nil {
-			sess := pt.session
-			pt.session = nil
-			pt.mu.Unlock()
-			if sess != nil {
-				_ = sess.Close()
-			}
-			// Always surface WaitTurn errors unless the consumer explicitly closed the stream.
-			select {
-			case ch <- makeAmpStreamEvent(ampEventError, ampErrorPayload{Message: err.Error()}):
-			case <-streamCtx.Done():
-			}
+			send(makeAmpStreamEvent(ampEventError, ampErrorPayload{Message: err.Error()}))
+			return
+		}
+
+		// A buffered send is not a handoff: the consumer may close halfway through
+		// the tool group. Keep ownership until it reads the finish marker.
+		rawUpstream := ""
+		if turn.Usage != nil {
+			rawUpstream = turn.Usage.Model
+		}
+		if !send(makeAmpStreamEvent(ampEventFinish, ampFinishPayload{
+			MessageID:     turn.MessageID,
+			UpstreamModel: NormalizeUpstreamModel(chatReq.Model, rawUpstream),
+			RawUpstream:   rawUpstream,
+			StopReason:    turn.StopReason,
+			Usage:         turn.Usage,
+		})) {
+			return
+		}
+		select {
+		case <-finishRead:
+		case <-streamCtx.Done():
+			return
+		}
+		if streamCtx.Err() != nil {
 			return
 		}
 
@@ -701,23 +730,12 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		nextExactKey := conversationKey(chatReq.Model, chatReq.SystemPrompt, toolSig, updatedConv)
 		nextLooseKey := looseConversationKey(chatReq.Model, updatedConv)
 
+		if streamCtx.Err() != nil {
+			return
+		}
+		owned = false
 		pt.mu.Unlock()
 		e.transformer.pool.Put(nextExactKey, nextLooseKey, pt)
-
-		// Emit finish immediately so downstream SSE receives finish_reason + usage with zero added latency.
-		rawUpstream := ""
-		if turn.Usage != nil {
-			rawUpstream = turn.Usage.Model
-		}
-		normalizedUpstream := NormalizeUpstreamModel(chatReq.Model, rawUpstream)
-
-		ch <- makeAmpStreamEvent(ampEventFinish, ampFinishPayload{
-			MessageID:     turn.MessageID,
-			UpstreamModel: normalizedUpstream,
-			RawUpstream:   rawUpstream,
-			StopReason:    turn.StopReason,
-			Usage:         turn.Usage,
-		})
 
 		// Optional post-turn enrichment: threadDisplayCostInfo + context-analysis (short timeout, never fails the turn).
 		var (
@@ -785,21 +803,24 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		}
 
 		if billingRoute != "" || costInfo != nil || contextAnalysis != nil || len(routingEntries) > 0 || paidCreditsUsed {
-			ch <- makeAmpStreamEvent(ampEventEnrichment, ampEnrichmentPayload{
+			if !send(makeAmpStreamEvent(ampEventEnrichment, ampEnrichmentPayload{
 				BillingRoute:    billingRoute,
 				PaidCreditsUsed: paidCreditsUsed,
 				ModelRouting:    routingEntries,
 				CostInfo:        costInfo,
 				ContextAnalysis: contextAnalysis,
-			})
+			})) {
+				return
+			}
 		}
-		ch <- makeAmpStreamEvent(ampEventDone, map[string]any{"ok": true})
+		send(makeAmpStreamEvent(ampEventDone, map[string]any{"ok": true}))
 	}()
 
 	return &ampChannelStream{
-		ctx:    ctx,
-		ch:     ch,
-		cancel: streamCancel,
+		ctx:        ctx,
+		ch:         ch,
+		finishRead: finishRead,
+		cancel:     streamCancel,
 	}, nil
 }
 
@@ -854,7 +875,10 @@ func attachAndBootstrapSession(
 		_ = sess.Close()
 		return nil, fmt.Errorf("amp client_resume (reattach) failed: %w", err)
 	}
-	sess.DrainStaleEvents(ctx, ackToolIDs)
+	if err := sess.DrainStaleEvents(ctx, ackToolIDs); err != nil {
+		_ = sess.Close()
+		return nil, err
+	}
 	return sess, nil
 }
 
@@ -923,12 +947,13 @@ func buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostnam
 }
 
 type ampChannelStream struct {
-	ctx     context.Context
-	ch      <-chan *httpclient.StreamEvent
-	cancel  context.CancelFunc
-	current *httpclient.StreamEvent
-	seenEnd bool
-	err     error
+	ctx        context.Context
+	ch         <-chan *httpclient.StreamEvent
+	finishRead chan struct{}
+	cancel     context.CancelFunc
+	current    *httpclient.StreamEvent
+	seenEnd    bool
+	err        error
 }
 
 func (s *ampChannelStream) Next() bool {
@@ -938,6 +963,9 @@ func (s *ampChannelStream) Next() bool {
 			s.err = s.ctx.Err()
 		}
 		return false
+	}
+	if ev != nil && ev.Type == ampEventFinish {
+		close(s.finishRead)
 	}
 	if ev != nil && (ev.Type == ampEventDone || ev.Type == ampEventError) {
 		s.seenEnd = true
