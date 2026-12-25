@@ -63,6 +63,7 @@ const requestFormatConditionOptions = [
   'typesafe/systemone',
   'ollama/chat',
   'seedance/video',
+  'amp/thread',
 ] as const;
 
 const contentFeatureConditionFields = [

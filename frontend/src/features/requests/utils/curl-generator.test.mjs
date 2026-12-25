@@ -20,6 +20,10 @@ test('uses the Seedance task endpoint for generated cURL', () => {
   assert.equal(getApiPath('seedance/video'), '/api/v3/contents/generations/tasks');
 });
 
+test('uses the Amp thread-actors endpoint for generated cURL', () => {
+  assert.equal(getApiPath('amp/thread'), '/api/thread-actors');
+});
+
 test('shell-escapes model-derived URLs in generated cURL', () => {
   assert.equal(
     escapeShellValue("https://example.com/models/a'b:generateContent"),

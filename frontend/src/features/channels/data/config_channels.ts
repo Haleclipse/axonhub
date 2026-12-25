@@ -47,6 +47,7 @@ import {
 } from '@lobehub/icons';
 import { AtlasCloudIcon } from '../components/atlas-cloud-icon';
 import { CommandCodeIcon } from '../components/commandcode-icon';
+import { AmpIcon } from '../components/amp-icon';
 import { EvolinkIcon } from '../components/evolink-icon';
 import { FennoIcon } from '../components/fenno-icon';
 import { TypeSafeIcon } from '../components/typesafe-icon';
@@ -954,6 +955,28 @@ export const CHANNEL_CONFIGS: Record<ChannelType, ChannelConfig> = {
     color: 'bg-cyan-100 text-cyan-800 border-cyan-200',
     icon: CommandCodeIcon,
   },
+  amp: {
+    channelType: 'amp',
+    baseURL: 'https://ampcode.com',
+    defaultModels: [
+      'anthropic/claude-opus-5-5',
+      'anthropic/claude-opus-5-6',
+      'anthropic/claude-sonnet-5-5',
+      'anthropic/claude-haiku-5-5',
+      'openai/gpt-6.3-astra',
+      'openai/gpt-6.2-astra',
+      'openai/gpt-6-astra',
+      'openai/gpt-6.1-sol',
+      'openai/gpt-6-luna',
+      'google-vertex/gemini-4-neon',
+      'zhipuai/glm-5.4',
+      'zhipuai/glm-5.3-flash',
+      'deepseek/deepseek-v4.1-flash',
+    ],
+    apiFormat: 'amp/thread' as ApiFormat,
+    color: 'bg-orange-100 text-orange-800 border-orange-200',
+    icon: AmpIcon,
+  },
 };
 
 /**
@@ -1019,7 +1042,8 @@ export type Provider =
   | 'evolink'
   | 'groq'
   | 'zenmux'
-  | 'commandcode';
+  | 'commandcode'
+  | 'amp';
 
 /**
  * Map channel type to provider
@@ -1102,6 +1126,7 @@ export const CHANNEL_TYPE_TO_PROVIDER: Record<ChannelType, Provider> = {
   zenmux_video: 'zenmux',
   commandcode: 'commandcode',
   commandcode_anthropic: 'commandcode',
+  amp: 'amp',
 };
 
 /**

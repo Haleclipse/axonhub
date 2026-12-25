@@ -30,6 +30,7 @@ export const apiFormatSchema = z.enum([
   'jina/embeddings',
   'typesafe/systemone',
   'ollama/chat',
+  'amp/thread',
   'qwen/realtime-ws',
 ]);
 
@@ -158,6 +159,7 @@ export const channelTypeSchema = z.enum([
   'zenmux_video',
   'commandcode',
   'commandcode_anthropic',
+  'amp',
 ]);
 export type ChannelType = z.infer<typeof channelTypeSchema>;
 
@@ -392,8 +394,20 @@ export const channelRealtimeSchema = z.union([z.object({
 }), z.object({ enabled: z.literal(false), protocol: z.literal(''), baseURL: z.literal(''), path: z.literal(''), handshakeTimeoutMs: z.null().optional(), clientEventsPerSecond: z.number().int().min(256).max(4096).optional().nullable() })]);
 export type ChannelRealtime = z.infer<typeof channelRealtimeSchema>;
 
+export const channelAmpSettingsSchema = z.object({
+  hostname: z.string().optional().nullable(),
+  workspaceBase: z.string().optional().nullable(),
+  clientVersion: z.string().optional().nullable(),
+  preventPaidCreditFallback: z.boolean().optional().nullable(),
+  fallbackCooldownMinutes: z.number().int().min(0).optional().nullable(),
+  includeCostInfo: z.boolean().optional().nullable(),
+  includeContextAnalysis: z.boolean().optional().nullable(),
+});
+export type ChannelAmpSettings = z.infer<typeof channelAmpSettingsSchema>;
+
 export const channelSettingsSchema = z.object({
   realtime: channelRealtimeSchema.optional().nullable(),
+  amp: channelAmpSettingsSchema.optional().nullable(),
   extraModelPrefix: z.string().optional(),
   modelMappings: z.array(modelMappingSchema).optional().nullable(),
   autoTrimedModelPrefixes: z.array(z.string()).optional().nullable(),
@@ -1068,7 +1082,7 @@ export const updateChannelInputSchema = z
     }
 
     // If we have an OAuth key but no type, check if it looks like Copilot credentials
-    const isCopilotKey = hasApiKey && data.credentials?.apiKey?.trim().startsWith('{');
+    const isCopilotKey = hasApiKey && effectiveType !== 'amp' && data.credentials?.apiKey?.trim().startsWith('{');
     const usesThirdPartyKeys = (effectiveType === 'codex' || effectiveType === 'claudecode') && hasApiKeys;
 
     if (!usesThirdPartyKeys && (isOAuthType || derivedType === 'github_copilot' || isCopilotKey)) {
