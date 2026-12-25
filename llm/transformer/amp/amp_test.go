@@ -1766,6 +1766,41 @@ func TestBuildImportMessages_IncludesMessageIDAndState(t *testing.T) {
 	require.Equal(t, blocks[1]["id"], resBlocks[0]["toolUseID"])
 }
 
+func TestBuildUserContentBlocks_AmpImageSchema(t *testing.T) {
+	blocks := buildUserContentBlocks(ampMessage{
+		Role: "user",
+		Text: "check screenshot",
+		Images: []ampImage{
+			{MediaType: "image/webp", Data: "UklGRg=="},
+			{MediaType: "image/jpg", Data: "/9j/4AAQ"},
+			{URL: "https://example.com/pic.png"},
+		},
+	})
+	require.Len(t, blocks, 4)
+
+	// Base64 webp uses camelCase mediaType + non-empty sourcePath (never Anthropic media_type).
+	img1 := blocks[1]
+	require.Equal(t, "image", img1["type"])
+	require.Equal(t, "image-1.webp", img1["sourcePath"])
+	src1 := img1["source"].(map[string]any)
+	require.Equal(t, "base64", src1["type"])
+	require.Equal(t, "image/webp", src1["mediaType"])
+	require.Equal(t, "UklGRg==", src1["data"])
+	_, hasSnake := src1["media_type"]
+	require.False(t, hasSnake, "Amp image source must not use snake_case media_type")
+
+	// image/jpg normalizes to Amp's allowed enum image/jpeg.
+	img2 := blocks[2]
+	require.Equal(t, "image-2.jpg", img2["sourcePath"])
+	require.Equal(t, "image/jpeg", img2["source"].(map[string]any)["mediaType"])
+
+	// HTTPS URL image uses Amp's url source + sourcePath.
+	img3 := blocks[3]
+	require.Equal(t, "image", img3["type"])
+	require.Equal(t, "https://example.com/pic.png", img3["sourcePath"])
+	require.Equal(t, map[string]any{"type": "url", "url": "https://example.com/pic.png"}, img3["source"])
+}
+
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
