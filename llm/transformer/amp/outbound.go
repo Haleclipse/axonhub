@@ -34,6 +34,7 @@ import (
 	"github.com/looplj/axonhub/llm/pipeline"
 	"github.com/looplj/axonhub/llm/streams"
 	"github.com/looplj/axonhub/llm/transformer"
+	"github.com/looplj/axonhub/llm/transformer/shared"
 )
 
 const enrichmentTimeout = 3 * time.Second
@@ -143,11 +144,16 @@ func (t *OutboundTransformer) AllowPassThroughBody(_ context.Context, _ *llm.Req
 	return false
 }
 
-func (t *OutboundTransformer) TransformRequest(_ context.Context, llmReq *llm.Request) (*httpclient.Request, error) {
+func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.Request) (*httpclient.Request, error) {
 	hostname, wsPath, projectDisplay := ResolveBootstrapEnv(t.hostname, t.workspaceBase, time.Now())
 	chatReq, err := buildAmpChatRequest(llmReq, hostname, wsPath, projectDisplay)
 	if err != nil {
 		return nil, err
+	}
+	if chatReq.SessionKey == "" {
+		if sid, ok := shared.GetSessionID(ctx); ok && strings.TrimSpace(sid) != "" {
+			chatReq.SessionKey = strings.TrimSpace(sid)
+		}
 	}
 	body, err := json.Marshal(chatReq)
 	if err != nil {
@@ -335,7 +341,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		hostname, wsPath, projectDisplay = ResolveBootstrapEnv(e.transformer.hostname, e.transformer.workspaceBase, time.Now())
 	}
 
-	pt, trail, reused := e.transformer.pool.Checkout(chatReq.Model, chatReq.SystemPrompt, toolSig, chatReq.Messages)
+	pt, trail, reused := e.transformer.pool.Checkout(chatReq.Model, chatReq.SystemPrompt, toolSig, chatReq.SessionKey, chatReq.Messages)
 	sessionMode := "new"
 	importedHistory := false
 	importedEndsWithTool := false
@@ -435,6 +441,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			model:          chatReq.Model,
 			system:         chatReq.SystemPrompt,
 			toolSig:        toolSig,
+			sessionKey:     chatReq.SessionKey,
 			hostname:       hostname,
 			workspacePath:  wsPath,
 			projectDisplay: projectDisplay,
@@ -458,17 +465,35 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	// Dispatch the next turn into threadActor.
 	dispatchErr := func() error {
 		if reused {
-			if len(pt.pendingToolIDs) > 0 && len(trail) > 0 && trail[0].Role == "tool" {
+			if len(pt.pendingToolIDs) > 0 {
+				sentTool := false
 				for _, tm := range trail {
-					if tm.Role != "tool" {
+					if tm.Role != "tool" || tm.ToolCallID == "" {
+						continue
+					}
+					if _, pending := pt.pendingToolIDs[tm.ToolCallID]; !pending {
 						continue
 					}
 					if err := pt.session.SendToolResult(ctx, tm.ToolCallID, tm.Text, tm.IsError); err != nil {
 						return fmt.Errorf("amp send tool result failed: %w", err)
 					}
 					delete(pt.pendingToolIDs, tm.ToolCallID)
+					sentTool = true
 				}
-				return nil
+				if sentTool {
+					return nil
+				}
+			}
+			var lastUser *ampMessage
+			for i := len(trail) - 1; i >= 0; i-- {
+				if trail[i].Role == "user" {
+					lastUser = &trail[i]
+					break
+				}
+			}
+			if lastUser != nil {
+				_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(*lastUser), "", false)
+				return err
 			}
 			last := trail[len(trail)-1]
 			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", false)
@@ -600,10 +625,15 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		updatedConv := make([]ampMessage, len(chatReq.Messages)+1)
 		copy(updatedConv, chatReq.Messages)
 		updatedConv[len(chatReq.Messages)] = assistantMsg
-		nextKey := conversationKey(chatReq.Model, chatReq.SystemPrompt, toolSig, updatedConv)
+		if chatReq.SessionKey != "" {
+			pt.sessionKey = chatReq.SessionKey
+		}
+		pt.msgCount = len(updatedConv)
+		nextExactKey := conversationKey(chatReq.Model, chatReq.SystemPrompt, toolSig, updatedConv)
+		nextLooseKey := looseConversationKey(chatReq.Model, updatedConv)
 
 		pt.mu.Unlock()
-		e.transformer.pool.Put(nextKey, pt)
+		e.transformer.pool.Put(nextExactKey, nextLooseKey, pt)
 
 		// Emit finish immediately so downstream SSE receives finish_reason + usage with zero added latency.
 		rawUpstream := ""
