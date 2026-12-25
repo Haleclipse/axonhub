@@ -37,7 +37,13 @@ import (
 	"github.com/looplj/axonhub/llm/transformer/shared"
 )
 
-const enrichmentTimeout = 3 * time.Second
+const (
+	enrichmentTimeout                = 3 * time.Second
+	costInfoToolTurnMinInterval      = 2 * time.Minute
+	costInfoFallbackToolTurnInterval = 90 * time.Second
+	costInfoFinalTurnMinInterval     = 30 * time.Second
+	costInfoRateLimitCooldown        = 5 * time.Minute
+)
 
 // PaidCreditFallbackEvent describes a turn that consumed paid Amp credits while protection was enabled.
 type PaidCreditFallbackEvent struct {
@@ -345,6 +351,9 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	sessionMode := "new"
 	importedHistory := false
 	importedEndsWithTool := false
+	reattachedThisTurn := false
+
+	ta := buildAmpThreadAgent(&chatReq)
 
 	if reused {
 		sessionMode = "reused"
@@ -357,26 +366,38 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		if pt.projectDisplay != "" {
 			projectDisplay = pt.projectDisplay
 		}
-	} else {
+		if !pt.isSessionAlive() {
+			if pt.threadID != "" {
+				reattachedSess, rerr := attachAndBootstrapSession(
+					ctx, client, pt.threadID, ta, &chatReq, hostname, wsPath, projectDisplay, pt.pendingToolIDs,
+				)
+				if rerr == nil {
+					pt.session = reattachedSess
+					sessionMode = "reattached"
+					reattachedThisTurn = true
+				} else {
+					slog.Warn("amp pooled thread re-attach failed; falling back to new thread",
+						"thread_id", pt.threadID,
+						"error", rerr,
+					)
+					pt.session = nil
+					pt.mu.Unlock()
+					pt = nil
+					reused = false
+					sessionMode = "new"
+				}
+			} else {
+				pt.session = nil
+				pt.mu.Unlock()
+				pt = nil
+				reused = false
+				sessionMode = "new"
+			}
+		}
+	}
+
+	if !reused {
 		// Create a fresh private threadActor with custom agent-definition.
-		// Always pass a non-nil []string so JSON encodes "tools":[] (never "tools":null,
-		// which Amp's threadAgent Zod schema rejects, and never omitted, which enables built-in tools).
-		toolNames := chatReq.ToolNames
-		if toolNames == nil {
-			toolNames = []string{}
-		}
-		def := &AgentDefinition{
-			Kind:                    "agent-definition",
-			Model:                   chatReq.Model,
-			Instructions:            chatReq.SystemPrompt,
-			OmitDefaultSystemPrompt: lo.ToPtr(true),
-			Tools:                   toolNames,
-			ReasoningEffort:         chatReq.ReasoningEffort,
-		}
-		ta := &ThreadAgent{
-			Type:       "custom-agent",
-			Definition: def,
-		}
 		creds, err := client.CreateOrAttachThreadActor(ctx, CreateThreadActorRequest{
 			ExecutorType: "local-client",
 			ThreadAgent:  ta,
@@ -390,6 +411,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		}
 
 		// Cold-start multi-turn history: natively import prior turns via POST /import.
+		resumeVersion := 0
 		if len(chatReq.Messages) > 1 {
 			endsWithTool := chatReq.Messages[len(chatReq.Messages)-1].Role == "tool"
 			toImport := chatReq.Messages[:len(chatReq.Messages)-1]
@@ -397,7 +419,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				toImport = chatReq.Messages
 			}
 			if importMsgs, ok := buildImportMessages(toImport); ok && len(importMsgs) > 0 {
-				status, _, ierr := client.ImportThreadMessages(ctx, creds, map[string]any{
+				status, respBody, ierr := client.ImportThreadMessages(ctx, creds, map[string]any{
 					"id":        creds.ThreadID,
 					"v":         len(importMsgs),
 					"agentMode": chatReq.Model,
@@ -406,7 +428,19 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				if ierr == nil && status >= 200 && status < 300 {
 					importedHistory = true
 					importedEndsWithTool = endsWithTool
+					resumeVersion = len(importMsgs)
 					sessionMode = "imported"
+				} else {
+					snippet := strings.TrimSpace(string(respBody))
+					if len(snippet) > 200 {
+						snippet = snippet[:200] + "..."
+					}
+					slog.Warn("amp POST /import failed; falling back to transcript",
+						"thread_id", creds.ThreadID,
+						"status", status,
+						"error", ierr,
+						"body", snippet,
+					)
 				}
 			}
 		}
@@ -425,9 +459,12 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			_ = sess.Close()
 			return nil, fmt.Errorf("amp executor_bootstrap failed: %w", err)
 		}
-		if _, err := sess.Resume(ctx, 0); err != nil {
+		if _, err := sess.Resume(ctx, resumeVersion); err != nil {
 			_ = sess.Close()
 			return nil, fmt.Errorf("amp client_resume failed: %w", err)
+		}
+		if importedHistory {
+			sess.DrainStaleEvents(ctx, nil)
 		}
 		if chatReq.Temperature != nil {
 			_ = sess.UpdateThreadSettings(ctx, map[string]any{
@@ -436,6 +473,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		}
 
 		pt = &PooledThread{
+			threadID:       creds.ThreadID,
 			session:        sess,
 			client:         client,
 			model:          chatReq.Model,
@@ -456,17 +494,12 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	costURL := threadURL + "/usage"
 	created := time.Now().Unix()
 
-	// Emit synthetic X-Amp-* headers immediately so even failed/canceled executions record the thread link.
-	syntheticHeaders := buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostname, wsPath, "", nil)
-	if req.OnResponseHeaders != nil {
-		req.OnResponseHeaders(ctx, syntheticHeaders)
-	}
-
-	// Dispatch the next turn into threadActor.
+	// Dispatch the next turn into threadActor (with one automatic re-attach retry if a live pooled WS just closed).
+	submittedToolIDs := make(map[string]struct{})
 	dispatchErr := func() error {
 		if reused {
+			var matchingTools []ampMessage
 			if len(pt.pendingToolIDs) > 0 {
-				sentTool := false
 				for _, tm := range trail {
 					if tm.Role != "tool" || tm.ToolCallID == "" {
 						continue
@@ -474,29 +507,59 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 					if _, pending := pt.pendingToolIDs[tm.ToolCallID]; !pending {
 						continue
 					}
-					if err := pt.session.SendToolResult(ctx, tm.ToolCallID, tm.Text, tm.IsError); err != nil {
-						return fmt.Errorf("amp send tool result failed: %w", err)
-					}
-					delete(pt.pendingToolIDs, tm.ToolCallID)
-					sentTool = true
+					matchingTools = append(matchingTools, tm)
+					submittedToolIDs[tm.ToolCallID] = struct{}{}
 				}
-				if sentTool {
+			}
+
+			dispatchReusedOnce := func() error {
+				pt.session.DrainStaleEvents(ctx, submittedToolIDs)
+				if len(matchingTools) > 0 {
+					for _, tm := range matchingTools {
+						if err := pt.session.SendToolResult(ctx, tm.ToolCallID, tm.Text, tm.IsError); err != nil {
+							return fmt.Errorf("amp send tool result failed: %w", err)
+						}
+					}
 					return nil
 				}
-			}
-			var lastUser *ampMessage
-			for i := len(trail) - 1; i >= 0; i-- {
-				if trail[i].Role == "user" {
-					lastUser = &trail[i]
-					break
+				var lastUser *ampMessage
+				for i := len(trail) - 1; i >= 0; i-- {
+					if trail[i].Role == "user" {
+						lastUser = &trail[i]
+						break
+					}
 				}
-			}
-			if lastUser != nil {
-				_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(*lastUser), "", false)
+				if lastUser != nil {
+					_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(*lastUser), "", false)
+					return err
+				}
+				last := trail[len(trail)-1]
+				_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", false)
 				return err
 			}
-			last := trail[len(trail)-1]
-			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", false)
+
+			err := dispatchReusedOnce()
+			if err != nil && !reattachedThisTurn && pt.threadID != "" && ctx.Err() == nil {
+				oldSess := pt.session
+				pt.session = nil
+				if oldSess != nil {
+					_ = oldSess.Close()
+				}
+				newSess, rerr := attachAndBootstrapSession(
+					ctx, client, pt.threadID, ta, &chatReq, hostname, wsPath, projectDisplay, pt.pendingToolIDs,
+				)
+				if rerr == nil {
+					pt.session = newSess
+					sessionMode = "reattached"
+					reattachedThisTurn = true
+					err = dispatchReusedOnce()
+				}
+			}
+			if err == nil {
+				for tid := range submittedToolIDs {
+					delete(pt.pendingToolIDs, tid)
+				}
+			}
 			return err
 		}
 
@@ -522,6 +585,11 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		_, err := pt.session.AppendUserMessage(ctx, []map[string]any{{"type": "text", "text": transcript}}, "", false)
 		return err
 	}()
+	// Emit synthetic X-Amp-* headers immediately (after any re-attach upgrade) so even failed executions record the thread link.
+	syntheticHeaders := buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostname, wsPath, "", nil)
+	if req.OnResponseHeaders != nil {
+		req.OnResponseHeaders(ctx, syntheticHeaders)
+	}
 	if dispatchErr != nil {
 		sess := pt.session
 		pt.session = nil
@@ -590,6 +658,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				case <-streamCtx.Done():
 				}
 			},
+			IgnoreToolIDs: submittedToolIDs,
 		})
 		if err != nil {
 			sess := pt.session
@@ -659,12 +728,30 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			contextAnalysis *ContextAnalysis
 		)
 		if e.transformer.includeCostInfo || e.transformer.preventPaidCreditFallback {
-			enrichCtx, enrichCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
-			if ci, cerr := client.GetThreadDisplayCostInfo(enrichCtx, threadID); cerr == nil && ci != nil {
-				costInfo = ci
-				routingEntries, billingRoute, paidCreditsUsed = ParseCostInfoRouting(ci)
+			cachedCI, lastFetch := pt.getCachedCostInfo()
+			if shouldFetchCostInfo(time.Now(), lastFetch, turn.StopReason, e.transformer.preventPaidCreditFallback, e.transformer.pool) {
+				enrichCtx, enrichCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
+				ci, cerr := client.GetThreadDisplayCostInfo(enrichCtx, threadID)
+				enrichCancel()
+				if cerr == nil && ci != nil {
+					pt.setCachedCostInfo(ci, time.Now())
+					costInfo = ci
+				} else {
+					if isCostInfoRateLimitErr(cerr) {
+						e.transformer.pool.MarkCostInfoRateLimited(time.Now().Add(costInfoRateLimitCooldown))
+						slog.Warn("amp threadDisplayCostInfo rate-limited; cooling down",
+							"thread_id", threadID,
+							"cooldown", costInfoRateLimitCooldown,
+						)
+					}
+					costInfo = cachedCI
+				}
+			} else {
+				costInfo = cachedCI
 			}
-			enrichCancel()
+			if costInfo != nil {
+				routingEntries, billingRoute, paidCreditsUsed = ParseCostInfoRouting(costInfo)
+			}
 		}
 		if e.transformer.includeContextAnalysis {
 			enrichCtx, enrichCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
@@ -714,6 +801,96 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		ch:     ch,
 		cancel: streamCancel,
 	}, nil
+}
+
+func buildAmpThreadAgent(chatReq *ampChatRequest) *ThreadAgent {
+	// Always pass a non-nil []string so JSON encodes "tools":[] (never "tools":null,
+	// which Amp's threadAgent Zod schema rejects, and never omitted, which enables built-in tools).
+	toolNames := chatReq.ToolNames
+	if toolNames == nil {
+		toolNames = []string{}
+	}
+	return &ThreadAgent{
+		Type: "custom-agent",
+		Definition: &AgentDefinition{
+			Kind:                    "agent-definition",
+			Model:                   chatReq.Model,
+			Instructions:            chatReq.SystemPrompt,
+			OmitDefaultSystemPrompt: lo.ToPtr(true),
+			Tools:                   toolNames,
+			ReasoningEffort:         chatReq.ReasoningEffort,
+		},
+	}
+}
+
+func attachAndBootstrapSession(
+	ctx context.Context,
+	client *Client,
+	threadID string,
+	ta *ThreadAgent,
+	chatReq *ampChatRequest,
+	hostname, wsPath, projectDisplay string,
+	ackToolIDs map[string]struct{},
+) (*ThreadSession, error) {
+	creds, err := client.AttachThreadActor(ctx, threadID, ta)
+	if err != nil {
+		return nil, fmt.Errorf("amp attach threadActor failed: %w", err)
+	}
+	sess, err := DialThreadSession(ctx, client, creds)
+	if err != nil {
+		return nil, err
+	}
+	if err := sess.ExecutorBootstrap(ctx, BootstrapOptions{
+		ThreadAgent:    ta,
+		Tools:          chatReq.Tools,
+		Workspace:      wsPath,
+		ProjectDisplay: projectDisplay,
+		Hostname:       hostname,
+	}); err != nil {
+		_ = sess.Close()
+		return nil, fmt.Errorf("amp executor_bootstrap (reattach) failed: %w", err)
+	}
+	if _, err := sess.Resume(ctx, creds.ThreadVersion); err != nil {
+		_ = sess.Close()
+		return nil, fmt.Errorf("amp client_resume (reattach) failed: %w", err)
+	}
+	sess.DrainStaleEvents(ctx, ackToolIDs)
+	return sess, nil
+}
+
+func shouldFetchCostInfo(now, lastFetch time.Time, stopReason string, preventFallback bool, pool *ThreadPool) bool {
+	if !pool.CanFetchCostInfo(now) {
+		return false
+	}
+	if lastFetch.IsZero() {
+		return true
+	}
+	if stopReason == "tool_calls" {
+		interval := costInfoToolTurnMinInterval
+		if preventFallback {
+			interval = costInfoFallbackToolTurnInterval
+		}
+		return now.Sub(lastFetch) >= interval
+	}
+	return now.Sub(lastFetch) >= costInfoFinalTurnMinInterval
+}
+
+func isCostInfoRateLimitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if httpErr, ok := errors.AsType[*httpclient.Error](err); ok {
+		if httpErr.StatusCode == http.StatusTooManyRequests {
+			return true
+		}
+		if strings.Contains(strings.ToLower(string(httpErr.Body)), "rate-limit-exceeded") {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "rate-limit-exceeded") ||
+		strings.Contains(msg, "http 429") ||
+		strings.Contains(msg, "limited to 60 requests")
 }
 
 func buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostname, workingDir, billingRoute string, totalCostUSD *float64) http.Header {

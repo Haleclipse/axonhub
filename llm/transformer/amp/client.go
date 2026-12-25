@@ -404,6 +404,20 @@ func (c *Client) DeleteThread(ctx context.Context, threadID string) error {
 	return err
 }
 
+// AttachThreadActor calls POST /api/thread-actors for an existing threadID to mint a fresh wsToken
+// and optionally attach a ThreadAgent (omitting create-only fields like executorType/threadMeta,
+// matching Amp CLI's Vo(threadId, ...)).
+func (c *Client) AttachThreadActor(ctx context.Context, threadID string, threadAgent *ThreadAgent) (*ThreadActorCredentials, error) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil, fmt.Errorf("threadID is required to attach thread actor")
+	}
+	return c.CreateOrAttachThreadActor(ctx, CreateThreadActorRequest{
+		ThreadID:    threadID,
+		ThreadAgent: threadAgent,
+	})
+}
+
 // CreateOrAttachThreadActor calls POST /api/thread-actors.
 func (c *Client) CreateOrAttachThreadActor(ctx context.Context, req CreateThreadActorRequest) (*ThreadActorCredentials, error) {
 	if req.ThreadAgent != nil && req.ThreadAgent.Definition != nil {
