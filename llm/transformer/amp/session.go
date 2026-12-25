@@ -9,7 +9,7 @@
 //   .agents/rules/go-general.md
 // 注意事项:
 //   RivetKit 协议要求 Sec-WebSocket-Protocol 携带 rivet_conn_params.<encodeURIComponent(json)>，
-//   且连接建立后必须每 5 秒发送文本帧 "ping" 维持心跳。
+//   连接建立后每 5 秒发送文本帧 "ping" 维持心跳，并在 5 分钟 wsToken 过期前周期性调用 client_reauthorize 续期。
 //   收到 tool_lease 事件时必须在读循环中同步发送 executor_tool_lease_ack，避免与随后的 executor_tool_result 竞态。
 //   所有自建 goroutine 必须带顶层 defer recover() 防护。
 
@@ -37,6 +37,14 @@ import (
 )
 
 const base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+var (
+	// Amp wsToken TTL is 300s (EKe = 300 in Amp CLI). Reauthorize proactively before expiry
+	// (matching Amp CLI vft: 300s - 30s - rand(0..15s) = 255s..270s).
+	wsReauthBaseInterval = 255 * time.Second
+	wsReauthJitter       = 15 * time.Second
+	wsReauthRetryDelay   = 15 * time.Second
+)
 
 // NewMessageID generates an Amp protocol message ID matching ^M-[0-9A-Za-z]{22}$.
 func NewMessageID() string {
@@ -287,6 +295,7 @@ func DialThreadSession(ctx context.Context, client *Client, creds *ThreadActorCr
 
 	go s.readLoop()
 	go s.pingLoop()
+	go s.reauthLoop()
 	return s, nil
 }
 
@@ -328,6 +337,78 @@ func (s *ThreadSession) pingLoop() {
 			if err != nil {
 				return
 			}
+		}
+	}
+}
+
+func nextWSReauthDelay() time.Duration {
+	base := wsReauthBaseInterval
+	if base <= 0 {
+		return 0
+	}
+	jitter := wsReauthJitter
+	if jitter <= 0 {
+		return base
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(jitter)))
+	if err != nil {
+		return base
+	}
+	return base + time.Duration(n.Int64())
+}
+
+// reauthLoop proactively renews the 5-minute wsToken via POST /api/thread-actors + client_reauthorize
+// so long-running pooled sessions and multi-minute local tool executions never get dropped at 300s.
+func (s *ThreadSession) reauthLoop() {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("amp thread session reauthLoop panic", "thread_id", s.creds.ThreadID, "panic", r)
+		}
+	}()
+
+	if s.client == nil || s.creds == nil || s.creds.ThreadID == "" {
+		return
+	}
+	delay := nextWSReauthDelay()
+	if delay <= 0 {
+		return
+	}
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	consecutiveFailures := 0
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+			rctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+			creds, err := s.client.AttachThreadActor(rctx, s.creds.ThreadID, nil)
+			if err == nil {
+				err = s.Reauthorize(rctx, creds.WSToken)
+			}
+			cancel()
+
+			if err != nil {
+				if s.ctx.Err() != nil {
+					return
+				}
+				consecutiveFailures++
+				slog.Warn("amp thread session client_reauthorize failed",
+					"thread_id", s.creds.ThreadID,
+					"attempt", consecutiveFailures,
+					"error", err,
+				)
+				if consecutiveFailures <= 2 && wsReauthRetryDelay > 0 {
+					timer.Reset(wsReauthRetryDelay)
+					continue
+				}
+				consecutiveFailures = 0
+			} else {
+				consecutiveFailures = 0
+			}
+			timer.Reset(nextWSReauthDelay())
 		}
 	}
 }
@@ -652,6 +733,45 @@ func (s *ThreadSession) ExecutorBootstrap(ctx context.Context, opts BootstrapOpt
 	return err
 }
 
+// Reauthorize refreshes the live WebSocket's wsToken authorization before the 5-minute TTL expires.
+func (s *ThreadSession) Reauthorize(ctx context.Context, wsToken string) error {
+	if strings.TrimSpace(wsToken) == "" {
+		return errors.New("amp reauthorize wsToken is empty")
+	}
+	_, err := s.Request(ctx, "client_reauthorize", map[string]any{
+		"wsToken": wsToken,
+	})
+	return err
+}
+
+// DrainStaleEvents consumes any buffered server events sitting in eventsCh prior to dispatching a
+// new turn on a reused or re-attached session, acknowledging stale tool leases in ackToolIDs.
+func (s *ThreadSession) DrainStaleEvents(ctx context.Context, ackToolIDs map[string]struct{}) {
+	if s == nil {
+		return
+	}
+	for {
+		select {
+		case ev, ok := <-s.eventsCh:
+			if !ok {
+				return
+			}
+			if ev.Type == "tool_lease" && len(ackToolIDs) > 0 {
+				var tl ToolLeaseEvent
+				if json.Unmarshal(ev.Raw, &tl) == nil && tl.ToolCallID != "" {
+					if _, match := ackToolIDs[tl.ToolCallID]; match {
+						ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+						_ = s.AckToolLease(ackCtx, tl.ToolCallID)
+						cancel()
+					}
+				}
+			}
+		default:
+			return
+		}
+	}
+}
+
 // Resume invokes client_resume to subscribe to live thread events.
 func (s *ThreadSession) Resume(ctx context.Context, version int) (json.RawMessage, error) {
 	return s.Request(ctx, "client_resume", map[string]any{
@@ -730,6 +850,9 @@ type StreamCallbacks struct {
 	OnThinkingDelta func(thinking string)
 	OnSignature     func(sig string)
 	OnToolCallDelta func(index int, id, name, argsDelta string)
+	// IgnoreToolIDs lists tool_call IDs whose results were just submitted in this turn so any
+	// stale replayed tool_lease or assistant message for those IDs after reconnect is ignored.
+	IgnoreToolIDs map[string]struct{}
 }
 
 // ToolCallResult captures one finalized assistant tool call from a turn.
@@ -1065,6 +1188,22 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if me.ParentToolUseID != "" || me.Message.Role != "assistant" {
 					continue
 				}
+				// Guard against replayed historical assistant tool_use messages after a reconnect/resume.
+				if cb != nil && len(cb.IgnoreToolIDs) > 0 {
+					msgToolCount := 0
+					ignoredCount := 0
+					for _, b := range me.Message.Content {
+						if b.Type == "tool_use" && b.ID != "" {
+							msgToolCount++
+							if _, ignore := cb.IgnoreToolIDs[b.ID]; ignore {
+								ignoredCount++
+							}
+						}
+					}
+					if msgToolCount > 0 && ignoredCount == msgToolCount {
+						continue
+					}
+				}
 				gotFinalMsg = true
 				if me.Message.MessageID != "" {
 					res.MessageID = me.Message.MessageID
@@ -1166,6 +1305,15 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				}
 				if tl.ParentToolCallID != "" {
 					continue
+				}
+				// Ignore stale replayed tool_lease for tool calls we already submitted results for.
+				if cb != nil && len(cb.IgnoreToolIDs) > 0 {
+					if _, ignore := cb.IgnoreToolIDs[tl.ToolCallID]; ignore {
+						ackCtx, ackCancel := context.WithTimeout(ctx, 5*time.Second)
+						_ = s.AckToolLease(ackCtx, tl.ToolCallID)
+						ackCancel()
+						continue
+					}
 				}
 				res.Leases = append(res.Leases, tl)
 				leasedToolIDs[tl.ToolCallID] = struct{}{}

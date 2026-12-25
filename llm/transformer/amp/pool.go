@@ -6,7 +6,8 @@
 // 遵循的 Rules:
 //   .agents/rules/go-general.md
 // 注意事项:
-//   池化仅复用存活的 WebSocket 会话；若检测到断线则回退到新建 threadActor + /import 导入历史。
+//   池化优先复用存活的 WebSocket 会话；若底层 WS 意外断开，保留 threadID 供调用方按原 threadId 重连附着，
+//   仅在重连失败时回退到新建 threadActor + /import 导入历史。
 //   后台空闲清理 goroutine 必须带顶层 defer recover() 防止意外崩溃。
 
 package amp
@@ -29,9 +30,10 @@ const (
 	defaultPoolArchiveDelay = 5 * time.Second
 )
 
-// PooledThread represents one live threadActor session reusable across turns.
+// PooledThread represents one threadActor session reusable across turns.
 type PooledThread struct {
 	mu             sync.Mutex
+	threadID       string
 	session        *ThreadSession
 	client         *Client
 	model          string
@@ -47,9 +49,44 @@ type PooledThread struct {
 	pendingToolIDs map[string]struct{}
 	indexedTools   []string
 	lastUsed       time.Time
+
+	costMu          sync.Mutex
+	lastCostInfo    *ThreadDisplayCostInfo
+	lastCostFetchAt time.Time
 }
 
-// ThreadPool holds idle live Amp threadActor sessions for a single AxonHub channel.
+func (pt *PooledThread) isSessionAlive() bool {
+	if pt == nil || pt.session == nil {
+		return false
+	}
+	select {
+	case <-pt.session.Done():
+		return false
+	default:
+		return true
+	}
+}
+
+func (pt *PooledThread) getCachedCostInfo() (*ThreadDisplayCostInfo, time.Time) {
+	if pt == nil {
+		return nil, time.Time{}
+	}
+	pt.costMu.Lock()
+	defer pt.costMu.Unlock()
+	return pt.lastCostInfo, pt.lastCostFetchAt
+}
+
+func (pt *PooledThread) setCachedCostInfo(info *ThreadDisplayCostInfo, fetchedAt time.Time) {
+	if pt == nil || info == nil {
+		return
+	}
+	pt.costMu.Lock()
+	pt.lastCostInfo = info
+	pt.lastCostFetchAt = fetchedAt
+	pt.costMu.Unlock()
+}
+
+// ThreadPool holds idle Amp threadActor sessions for a single AxonHub channel.
 // Sessions are indexed across four lookup tiers:
 //  1. pending tool_call ID (exact match for tool result continuations even if system/tools drift)
 //  2. exact conversation prefix (model + system + toolSig + canonical messages)
@@ -65,6 +102,31 @@ type ThreadPool struct {
 	maxSize   int
 	stopCh    chan struct{}
 	stopped   sync.Once
+
+	costLimitMu          sync.Mutex
+	costInfoBlockedUntil time.Time
+}
+
+// CanFetchCostInfo reports whether channel-wide threadDisplayCostInfo rate-limit cooldown has elapsed.
+func (p *ThreadPool) CanFetchCostInfo(now time.Time) bool {
+	if p == nil {
+		return true
+	}
+	p.costLimitMu.Lock()
+	defer p.costLimitMu.Unlock()
+	return p.costInfoBlockedUntil.IsZero() || !now.Before(p.costInfoBlockedUntil)
+}
+
+// MarkCostInfoRateLimited suppresses threadDisplayCostInfo requests across this channel pool until until.
+func (p *ThreadPool) MarkCostInfoRateLimited(until time.Time) {
+	if p == nil {
+		return
+	}
+	p.costLimitMu.Lock()
+	if until.After(p.costInfoBlockedUntil) {
+		p.costInfoBlockedUntil = until
+	}
+	p.costLimitMu.Unlock()
 }
 
 // NewThreadPool constructs a ThreadPool and starts its background idle eviction loop.
@@ -219,10 +281,11 @@ func (p *ThreadPool) Checkout(model, systemPrompt, toolSig, sessionKey string, c
 	}
 
 	// Tier 3: System-tolerant conversation prefix match (handles dynamic timestamps/reminders in system prompt).
+	// Guard against tool-less auxiliary calls (e.g. composer prediction / recap) hijacking a tool-bearing thread.
 	if pt == nil {
 		for prefixLen := len(conv) - 1; prefixLen >= 2; prefixLen-- {
 			lkey := looseConversationKey(model, conv[:prefixLen])
-			if cand, ok := p.byLoose[lkey]; ok && len(cand.indexedTools) == 0 {
+			if cand, ok := p.byLoose[lkey]; ok && len(cand.indexedTools) == 0 && (cand.toolSig == "" || toolSig != "") {
 				p.unlinkLocked(cand)
 				pt = cand
 				trail = conv[prefixLen:]
@@ -233,7 +296,7 @@ func (p *ThreadPool) Checkout(model, systemPrompt, toolSig, sessionKey string, c
 
 	// Tier 4: Explicit client session key (prompt_cache_key / session_id) for multi-turn continuations.
 	if pt == nil && sessionKey != "" {
-		if cand, ok := p.bySession[sessionIndexKey(model, sessionKey)]; ok && len(cand.indexedTools) == 0 {
+		if cand, ok := p.bySession[sessionIndexKey(model, sessionKey)]; ok && len(cand.indexedTools) == 0 && (cand.toolSig == "" || toolSig != "") {
 			p.unlinkLocked(cand)
 			pt = cand
 			if cand.msgCount > 0 && cand.msgCount < len(conv) {
@@ -251,17 +314,14 @@ func (p *ThreadPool) Checkout(model, systemPrompt, toolSig, sessionKey string, c
 	}
 
 	pt.mu.Lock()
-	if pt.session == nil {
+	if pt.threadID == "" && pt.session != nil {
+		pt.threadID = pt.session.ThreadID()
+	}
+	if pt.threadID == "" && pt.session == nil {
 		pt.mu.Unlock()
 		return nil, nil, false
 	}
-	select {
-	case <-pt.session.Done():
-		pt.mu.Unlock()
-		return nil, nil, false
-	default:
-		return pt, trail, true
-	}
+	return pt, trail, true
 }
 
 // Put stores a healthy PooledThread back into the pool under all applicable lookup indexes.

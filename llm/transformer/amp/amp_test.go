@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1364,6 +1365,405 @@ func TestTokenProvider_AmpCLIRefreshParity(t *testing.T) {
 		require.Equal(t, newJWT, tok2)
 		require.Equal(t, int32(1), refreshCalls.Load())
 	})
+}
+
+func TestThreadSession_ProactiveReauthorize(t *testing.T) {
+	origBase := wsReauthBaseInterval
+	origJitter := wsReauthJitter
+	origRetry := wsReauthRetryDelay
+	wsReauthBaseInterval = 40 * time.Millisecond
+	wsReauthJitter = 0
+	wsReauthRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() {
+		wsReauthBaseInterval = origBase
+		wsReauthJitter = origJitter
+		wsReauthRetryDelay = origRetry
+	})
+
+	const threadID = "T-01a2ad00-0000-7000-8000-000000000010"
+	var attachCalls atomic.Int32
+	reauthCh := make(chan string, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			require.Equal(t, threadID, body["threadId"])
+			_, hasExecType := body["executorType"]
+			require.False(t, hasExecType, "attach request must omit create-only executorType")
+			_, hasMeta := body["threadMeta"]
+			require.False(t, hasMeta, "attach request must omit create-only threadMeta")
+			n := attachCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
+				ThreadID:      threadID,
+				WSToken:       "ws_refreshed_" + string(rune('0'+n)),
+				ThreadVersion: 12,
+			})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string          `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				if rpc.Method == "client_reauthorize" {
+					var p struct {
+						WSToken string `json:"wsToken"`
+					}
+					_ = json.Unmarshal(rpc.Params, &p)
+					select {
+					case reauthCh <- p.WSToken:
+					default:
+					}
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	client := NewClient(tp, nil)
+
+	sess, err := DialThreadSession(context.Background(), client, &ThreadActorCredentials{
+		ThreadID:      threadID,
+		WSToken:       "ws_initial",
+		ThreadVersion: 12,
+	})
+	require.NoError(t, err)
+	defer sess.Close()
+
+	select {
+	case tok := <-reauthCh:
+		require.Equal(t, "ws_refreshed_1", tok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for proactive client_reauthorize")
+	}
+	require.GreaterOrEqual(t, attachCalls.Load(), int32(1))
+}
+
+func TestMultiTurnSessionContinuity_ReattachAfterWSDisconnect(t *testing.T) {
+	const threadID = "T-01a2ad00-0000-7000-8000-000000000011"
+	var (
+		createCalls     atomic.Int32
+		attachCalls     atomic.Int32
+		wsConns         atomic.Int32
+		toolResultsSent atomic.Int32
+		mu              sync.Mutex
+		resumeVersions  []int
+		firstConn       *websocket.Conn
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if tid, _ := body["threadId"].(string); tid != "" {
+				require.Equal(t, threadID, tid)
+				_, hasExec := body["executorType"]
+				require.False(t, hasExec, "re-attach must not send create-only executorType")
+				attachCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
+					ThreadID:      threadID,
+					WSToken:       "ws_reattached",
+					ThreadVersion: 42,
+				})
+				return
+			}
+			createCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
+				ThreadID:      threadID,
+				WSToken:       "ws_initial",
+				ThreadVersion: 0,
+			})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			connNum := wsConns.Add(1)
+			if connNum == 1 {
+				mu.Lock()
+				firstConn = conn
+				mu.Unlock()
+			}
+			defer conn.CloseNow()
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string          `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				if rpc.Method == "client_resume" {
+					var p struct {
+						Version int `json:"version"`
+					}
+					_ = json.Unmarshal(rpc.Params, &p)
+					mu.Lock()
+					resumeVersions = append(resumeVersions, p.Version)
+					mu.Unlock()
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+				switch rpc.Method {
+				case "client_append_user_msg":
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "message_added",
+						"params": map[string]any{
+							"message": map[string]any{
+								"role":      "assistant",
+								"messageId": "M-wait-1",
+								"content": []map[string]any{
+									{"type": "tool_use", "id": "TU-wait000000000000000001", "name": "wait", "input": map[string]any{"seconds": 300}},
+								},
+								"state": map[string]any{"type": "complete", "stopReason": "tool_use"},
+							},
+						},
+					}))
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "tool_lease",
+						"params": map[string]any{"toolCallId": "TU-wait000000000000000001", "toolName": "wait"},
+					}))
+				case "client_resume":
+					if connNum == 2 {
+						// Simulate server re-sending stale tool_lease for the pending wait tool upon reconnect.
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "tool_lease",
+							"params": map[string]any{"toolCallId": "TU-wait000000000000000001", "toolName": "wait"},
+						}))
+					}
+				case "executor_tool_result":
+					toolResultsSent.Add(1)
+					// Also simulate a late duplicate stale tool_lease arriving after dispatch; WaitTurn must ignore it.
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "tool_lease",
+						"params": map[string]any{"toolCallId": "TU-wait000000000000000001", "toolName": "wait"},
+					}))
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "message_added",
+						"params": map[string]any{
+							"message": map[string]any{
+								"role":      "assistant",
+								"messageId": "M-wait-2",
+								"content":   []map[string]any{{"type": "text", "text": "Resumed seamlessly in same thread."}},
+								"state":     map[string]any{"type": "complete", "stopReason": "end_turn"},
+							},
+						},
+					}))
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	pool := NewThreadPool()
+	defer pool.Close()
+	out, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:       srv.URL,
+		TokenProvider: tp,
+		ThreadPool:    pool,
+	})
+	require.NoError(t, err)
+	in := responses.NewInboundTransformer()
+	exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+
+	runTurn := func(body string) (*httpclient.Response, http.Header) {
+		llmReq, err := in.TransformRequest(context.Background(), &httpclient.Request{
+			Headers: http.Header{"Content-Type": {"application/json"}},
+			Body:    []byte(body),
+		})
+		require.NoError(t, err)
+		httpReq, err := out.TransformRequest(context.Background(), llmReq)
+		require.NoError(t, err)
+		var hdr http.Header
+		httpReq.OnResponseHeaders = func(_ context.Context, h http.Header) { hdr = h.Clone() }
+		resp, err := exec.Do(context.Background(), httpReq)
+		require.NoError(t, err)
+		return resp, hdr
+	}
+
+	// Turn 1: creates thread and receives wait tool call.
+	_, hdr1 := runTurn(`{
+		"model": "openai/gpt-6.3-astra",
+		"instructions": "You are an agent.",
+		"input": [{"type": "message", "role": "user", "content": "wait 300s"}],
+		"tools": [{"type": "function", "name": "wait", "parameters": {"type": "object", "properties": {"seconds": {"type": "integer"}}}}]
+	}`)
+	require.Equal(t, "new", hdr1.Get("X-Amp-Session-Mode"))
+	require.Equal(t, threadID, hdr1.Get("X-Amp-Thread-Id"))
+
+	// Forcibly sever the first WebSocket to simulate a 5-minute server disconnect during local tool execution.
+	mu.Lock()
+	fc := firstConn
+	mu.Unlock()
+	require.NotNil(t, fc)
+	_ = fc.Close(websocket.StatusGoingAway, "simulated 5m timeout")
+	time.Sleep(40 * time.Millisecond)
+
+	// Turn 2: submits wait tool result -> MUST re-attach to the exact same threadID without creating a new thread!
+	resp2, hdr2 := runTurn(`{
+		"model": "openai/gpt-6.3-astra",
+		"instructions": "You are an agent.",
+		"input": [
+			{"type": "message", "role": "user", "content": "wait 300s"},
+			{"type": "function_call", "call_id": "TU-wait000000000000000001", "name": "wait", "arguments": "{\"seconds\":300}"},
+			{"type": "function_call_output", "call_id": "TU-wait000000000000000001", "output": "waited 300s"}
+		],
+		"tools": [{"type": "function", "name": "wait", "parameters": {"type": "object", "properties": {"seconds": {"type": "integer"}}}}]
+	}`)
+	require.Equal(t, "reattached", hdr2.Get("X-Amp-Session-Mode"))
+	require.Equal(t, threadID, hdr2.Get("X-Amp-Thread-Id"))
+	require.Contains(t, string(resp2.Body), "Resumed seamlessly in same thread.")
+	require.Equal(t, int32(1), createCalls.Load(), "must never create a second Amp thread on WS drop")
+	require.Equal(t, int32(1), attachCalls.Load(), "must re-attach to the existing threadId once")
+	require.Equal(t, int32(1), toolResultsSent.Load())
+
+	mu.Lock()
+	require.Equal(t, []int{0, 42}, resumeVersions, "re-attach must resume from creds.ThreadVersion to avoid replaying old turns")
+	mu.Unlock()
+}
+
+func TestThreadPool_ToolLessAuxiliaryDoesNotHijackMainThread(t *testing.T) {
+	pool := NewThreadPool()
+	defer pool.Close()
+
+	baseConv := []ampMessage{
+		{Role: "user", Text: "optimize fps"},
+		{Role: "assistant", Text: "Done optimizing."},
+	}
+	toolSig := computeToolSignature([]ToolDefinition{{Name: "eval", InputSchema: map[string]any{"type": "object"}}})
+
+	pt := &PooledThread{
+		threadID:       "T-main-thread",
+		model:          "openai/gpt-6.3-astra",
+		system:         "Main agent prompt (t=1)",
+		toolSig:        toolSig,
+		sessionKey:     "sess-main",
+		msgCount:       len(baseConv),
+		pendingToolIDs: map[string]struct{}{},
+	}
+	pool.Put(
+		conversationKey(pt.model, pt.system, pt.toolSig, baseConv),
+		looseConversationKey(pt.model, baseConv),
+		pt,
+	)
+
+	// Auxiliary composer-prediction call shares history + sessionKey but passes NO tools (toolSig == "").
+	auxConv := append(append([]ampMessage{}, baseConv...), ampMessage{Role: "user", Text: "<composer-prediction>Predict next"})
+	gotAux, _, okAux := pool.Checkout(pt.model, "Predictor system prompt", "", "sess-main", auxConv)
+	require.False(t, okAux, "tool-less auxiliary request must not hijack a tool-bearing main thread")
+	require.Nil(t, gotAux)
+
+	// Real follow-up WITH tools and drifted system prompt must still match and reuse the pristine main thread.
+	realConv := append(append([]ampMessage{}, baseConv...), ampMessage{Role: "user", Text: "next step"})
+	gotMain, trail, okMain := pool.Checkout(pt.model, "Main agent prompt (t=2)", toolSig, "sess-main", realConv)
+	require.True(t, okMain)
+	require.Equal(t, "T-main-thread", gotMain.threadID)
+	require.Len(t, trail, 1)
+	require.Equal(t, "next step", trail[0].Text)
+	gotMain.mu.Unlock()
+}
+
+func TestAmpOutbound_CostInfoThrottlingAndRateLimitCooldown(t *testing.T) {
+	pool := NewThreadPool()
+	defer pool.Close()
+
+	now := time.Now()
+	// First turn always fetches.
+	require.True(t, shouldFetchCostInfo(now, time.Time{}, "tool_calls", false, pool))
+	// Immediate second intermediate tool turn is throttled.
+	require.False(t, shouldFetchCostInfo(now.Add(15*time.Second), now, "tool_calls", false, pool))
+	// After 2m, intermediate tool turn fetches again.
+	require.True(t, shouldFetchCostInfo(now.Add(2*time.Minute+time.Second), now, "tool_calls", false, pool))
+	// With fallback protection enabled, interval tightens to 90s.
+	require.False(t, shouldFetchCostInfo(now.Add(60*time.Second), now, "tool_calls", true, pool))
+	require.True(t, shouldFetchCostInfo(now.Add(91*time.Second), now, "tool_calls", true, pool))
+	// Final end_turn refreshes after 30s.
+	require.False(t, shouldFetchCostInfo(now.Add(10*time.Second), now, "stop", false, pool))
+	require.True(t, shouldFetchCostInfo(now.Add(31*time.Second), now, "stop", false, pool))
+
+	// Channel-wide rate-limit cooldown suppresses all fetches until expiry.
+	require.True(t, isCostInfoRateLimitErr(
+		&httpclient.Error{StatusCode: 429, Body: []byte("rate-limit-exceeded")},
+	))
+	pool.MarkCostInfoRateLimited(now.Add(5 * time.Minute))
+	require.False(t, shouldFetchCostInfo(now.Add(1*time.Minute), time.Time{}, "stop", true, pool))
+	require.True(t, shouldFetchCostInfo(now.Add(5*time.Minute+time.Second), time.Time{}, "stop", true, pool))
+}
+
+func TestBuildImportMessages_IncludesMessageIDAndState(t *testing.T) {
+	msgs, ok := buildImportMessages([]ampMessage{
+		{Role: "user", Text: "hello"},
+		{
+			Role:     "assistant",
+			Thinking: "unsigned draft thought",
+			Text:     "calling eval",
+			ToolCalls: []ampToolCall{
+				{ID: "call_abc", Name: "eval", Arguments: `{"code":"1+1"}`},
+			},
+		},
+		{Role: "tool", ToolCallID: "call_abc", Text: "2"},
+	})
+	require.True(t, ok)
+	require.Len(t, msgs, 3)
+
+	// User message has M-* messageId.
+	require.True(t, strings.HasPrefix(msgs[0]["messageId"].(string), "M-"))
+
+	// Assistant message has M-* messageId, state={type: complete}, complete=true on tool_use, and omits unsigned thinking.
+	require.True(t, strings.HasPrefix(msgs[1]["messageId"].(string), "M-"))
+	require.Equal(t, map[string]any{"type": "complete"}, msgs[1]["state"])
+	blocks := msgs[1]["content"].([]map[string]any)
+	require.Len(t, blocks, 2) // text + tool_use (unsigned thinking omitted)
+	require.Equal(t, "tool_use", blocks[1]["type"])
+	require.Equal(t, true, blocks[1]["complete"])
+	require.True(t, isValidAmpToolID(blocks[1]["id"].(string)))
+
+	// Tool result message has M-* messageId and matching normalized toolUseID.
+	require.True(t, strings.HasPrefix(msgs[2]["messageId"].(string), "M-"))
+	resBlocks := msgs[2]["content"].([]map[string]any)
+	require.Equal(t, blocks[1]["id"], resBlocks[0]["toolUseID"])
 }
 
 func mustJSON(v any) []byte {

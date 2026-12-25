@@ -493,8 +493,9 @@ func buildImportMessages(msgs []ampMessage) ([]map[string]any, bool) {
 			return
 		}
 		out = append(out, map[string]any{
-			"role":    "user",
-			"content": pendingToolResults,
+			"role":      "user",
+			"messageId": NewMessageID(),
+			"content":   pendingToolResults,
 		})
 		pendingToolResults = nil
 	}
@@ -504,21 +505,19 @@ func buildImportMessages(msgs []ampMessage) ([]map[string]any, bool) {
 		case "user":
 			flushToolResults()
 			out = append(out, map[string]any{
-				"role":    "user",
-				"content": buildUserContentBlocks(m),
+				"role":      "user",
+				"messageId": NewMessageID(),
+				"content":   buildUserContentBlocks(m),
 			})
 		case "assistant":
 			flushToolResults()
 			var blocks []map[string]any
-			if m.Thinking != "" {
-				tb := map[string]any{
-					"type":     "thinking",
-					"thinking": m.Thinking,
-				}
-				if m.Signature != "" {
-					tb["signature"] = m.Signature
-				}
-				blocks = append(blocks, tb)
+			if m.Thinking != "" && m.Signature != "" {
+				blocks = append(blocks, map[string]any{
+					"type":      "thinking",
+					"thinking":  m.Thinking,
+					"signature": m.Signature,
+				})
 			}
 			if m.Text != "" {
 				blocks = append(blocks, map[string]any{
@@ -537,18 +536,21 @@ func buildImportMessages(msgs []ampMessage) ([]map[string]any, bool) {
 					inputObj = map[string]any{}
 				}
 				blocks = append(blocks, map[string]any{
-					"type":  "tool_use",
-					"id":    normalizeID(tc.ID),
-					"name":  tc.Name,
-					"input": inputObj,
+					"type":     "tool_use",
+					"id":       normalizeID(tc.ID),
+					"name":     tc.Name,
+					"complete": true,
+					"input":    inputObj,
 				})
 			}
 			if len(blocks) == 0 {
 				blocks = append(blocks, map[string]any{"type": "text", "text": ""})
 			}
 			out = append(out, map[string]any{
-				"role":    "assistant",
-				"content": blocks,
+				"role":      "assistant",
+				"messageId": NewMessageID(),
+				"content":   blocks,
+				"state":     map[string]any{"type": "complete"},
 			})
 		case "tool":
 			run := map[string]any{
