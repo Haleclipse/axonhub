@@ -168,6 +168,9 @@ func classifyAcceptedTerminalEvent(event *httpclient.StreamEvent) streamTerminal
 	if eventType == "error" || jsonEventType == "error" {
 		return streamTerminalFailed
 	}
+	if eventType == "amp.error" {
+		return streamTerminalFailed
+	}
 
 	if eventType == "response.cancelled" || jsonEventType == "response.cancelled" ||
 		responseStatus == responseStatusCanceledBritish || responseStatus == "canceled" {

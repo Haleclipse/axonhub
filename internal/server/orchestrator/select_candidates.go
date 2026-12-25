@@ -61,6 +61,7 @@ func selectCandidates(inbound *PersistentInboundTransformer, quotaProvider Provi
 		}
 
 		selector = WithStreamPolicySelector(selector)
+		selector = WithAmpPauseSelector(selector)
 
 		settings := inbound.state.settings()
 		gate := NewQuotaRoutingGate(quotaProvider, settings.QuotaRouting)

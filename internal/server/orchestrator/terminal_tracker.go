@@ -108,6 +108,9 @@ func isNonChoiceTerminalEvent(event *httpclient.StreamEvent) bool {
 	if event.Type == "interaction.completed" || interactionType == "interaction.completed" {
 		return true
 	}
+	if event.Type == "amp.done" || event.Type == "amp.error" {
+		return true
+	}
 	return isResponsesTerminalEvent(event.Type) ||
 		isResponsesTerminalEvent(eventType) ||
 		event.Type == "message_stop" ||

@@ -73,6 +73,8 @@ var attemptProtocolControls = map[llm.APIFormat]protocolControls{
 	llm.APIFormatSeedanceVideo:         modelControls,
 	llm.APIFormatZenmuxVideo:           modelControls,
 	llm.APIFormatModelScopeImage:       modelControls,
+	// amp/outbound.go places the JSON ampChatRequest envelope in Body.
+	llm.APIFormatAmpThread: {exact: []string{"protocol", "model", "stream"}},
 	// AI SDK formats are inbound-only today. Routing controls remain host-owned
 	// if a future outbound uses these formats.
 	llm.APIFormatAiSDKText:       chatControls,

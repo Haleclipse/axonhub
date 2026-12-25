@@ -599,6 +599,12 @@ func (svc *ChannelService) createChannel(ctx context.Context, input ent.CreateCh
 			return nil, err
 		}
 	}
+	if input.Type == channel.TypeAmp {
+		if err := validateAmpBaseURL(lo.FromPtr(input.BaseURL)); err != nil {
+			return nil, err
+		}
+		normalizeAmpSettings(input.Settings)
+	}
 
 	if err := NormalizeAPIKeyAutoDisableRules(input.Policies); err != nil {
 		return nil, err
@@ -1092,6 +1098,12 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 		if err := validateCommandCodeBaseURL(effectiveBaseURL); err != nil {
 			return nil, err
 		}
+	}
+	if effectiveType == channel.TypeAmp {
+		if err := validateAmpBaseURL(effectiveBaseURL); err != nil {
+			return nil, err
+		}
+		normalizeAmpSettings(input.Settings)
 	}
 
 	// Check if name is being updated and if it conflicts with existing channels

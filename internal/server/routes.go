@@ -48,6 +48,7 @@ type Handlers struct {
 	ClaudeCode         *api.ClaudeCodeHandlers
 	Antigravity        *api.AntigravityHandlers
 	Copilot            *api.CopilotHandlers
+	Amp                *api.AmpHandlers
 	RequestContent     *api.RequestContentHandlers
 	OIDC               *api.OIDCHandlers
 	RequestPreview     *api.RequestPreviewHandlers
@@ -153,6 +154,9 @@ func SetupRoutes(server *Server, handlers Handlers, client *ent.Client, services
 
 		adminGroup.POST("/copilot/oauth/start", handlers.Copilot.StartOAuth)
 		adminGroup.POST("/copilot/oauth/poll", handlers.Copilot.PollOAuth)
+
+		adminGroup.POST("/amp/oauth/start", handlers.Amp.StartOAuth)
+		adminGroup.POST("/amp/oauth/exchange", handlers.Amp.Exchange)
 
 		// OIDC Manual Linking
 		adminGroup.GET("/oidc/link/:provider", handlers.OIDC.GetLinkAuthorizeURL)

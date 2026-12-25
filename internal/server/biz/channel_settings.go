@@ -28,6 +28,7 @@ import (
 // direct GraphQL callers.
 type UpdateChannelSettingsInput struct {
 	Realtime                    *objects.ChannelRealtimeConfig        `json:"realtime"`
+	Amp                         *objects.ChannelAmpSettings           `json:"amp"`
 	ExtraModelPrefix            *string                               `json:"extraModelPrefix"`
 	ModelMappings               []objects.ModelMapping                `json:"modelMappings"`
 	AutoTrimedModelPrefixes     []string                              `json:"autoTrimedModelPrefixes"`
@@ -66,6 +67,11 @@ func (i *UpdateChannelSettingsInput) Apply(base *objects.ChannelSettings) object
 	}
 	if i.Realtime != nil {
 		merged.Realtime = i.Realtime
+	}
+	if i.Amp != nil {
+		cp := *i.Amp
+		merged.Amp = &cp
+		normalizeAmpSettings(&merged)
 	}
 
 	if i.ExtraModelPrefix != nil {
