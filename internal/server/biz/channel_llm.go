@@ -2042,10 +2042,16 @@ func (svc *ChannelService) refreshOAuthTokenWithClient(ctx context.Context, db *
 			}
 
 			var winner *oauth.OAuthCredentials
-			if current.Type == ch.Type && current.Credentials.IsOAuth() {
-				winner, reloadErr = current.Credentials.ResolveOAuthCredentials()
-				if reloadErr != nil {
-					return &oauth.CredentialConflictError{}
+			if current.Type == ch.Type {
+				if current.Credentials.IsOAuth() {
+					winner, reloadErr = current.Credentials.ResolveOAuthCredentials()
+					if reloadErr != nil {
+						return &oauth.CredentialConflictError{}
+					}
+				} else if current.Type == channel.TypeAmp {
+					if ampCreds, isStatic, ampErr := resolveAmpCredentials(current, "", current.BaseURL); ampErr == nil && !isStatic {
+						winner = ampCreds
+					}
 				}
 			}
 			return &oauth.CredentialConflictError{Credentials: winner}

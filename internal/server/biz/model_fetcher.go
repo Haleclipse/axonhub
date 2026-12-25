@@ -526,7 +526,8 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 			hc = hc.WithProxy(proxyConfig)
 		}
 		hc = hc.WithRejectHTTPSDowngrade()
-		return f.fetchAmpModels(ctx, input.BaseURL, apiKey, savedChannel, hc), nil
+		useSavedPersistence := savedChannel != nil && (input.APIKey == nil || strings.TrimSpace(*input.APIKey) == "")
+		return f.fetchAmpModels(ctx, input.BaseURL, apiKey, useSavedPersistence, savedChannel, hc), nil
 	}
 	if channelType == channel.TypeClaudecode {
 		if apiKey == "" {

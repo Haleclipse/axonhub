@@ -617,6 +617,172 @@ func TestResponsesAPI_CustomToolStreamAndPoolReuse(t *testing.T) {
 	require.Equal(t, key1, key2Prefix, "Turn 2 Responses replay must match Turn 1 pool prefix")
 }
 
+func TestTokenProvider_AmpCLIRefreshParity(t *testing.T) {
+	t.Run("transient 503 retries and succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		freshJWT := makeTestJWT(time.Now().Add(5 * time.Minute))
+
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/auth/oauth-config":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"clientID": "client_amp",
+					"apiURL":   srv.URL,
+				})
+			case "/user_management/authenticate":
+				if attempts.Add(1) < 3 {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":"temporarily_unavailable"}`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  freshJWT,
+					"refresh_token": "rt_rotated_ok",
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tp, err := NewTokenProvider(TokenProviderParams{
+			BaseURL: srv.URL,
+			Credentials: &oauth.OAuthCredentials{
+				AccessToken:  makeTestJWT(time.Now().Add(-1 * time.Minute)),
+				RefreshToken: "rt_initial",
+			},
+		})
+		require.NoError(t, err)
+		tp.retryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+		tp.retryJitterMax = 0
+
+		tok, err := tp.GetToken(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, freshJWT, tok)
+		require.Equal(t, int32(3), attempts.Load())
+	})
+
+	t.Run("unexpired jwt inside skew survives transient refresh failure", func(t *testing.T) {
+		expiringJWT := makeTestJWT(time.Now().Add(60 * time.Second))
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/auth/oauth-config":
+				_ = json.NewEncoder(w).Encode(map[string]any{"clientID": "client_amp", "apiURL": srv.URL})
+			case "/user_management/authenticate":
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate_limit"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tp, err := NewTokenProvider(TokenProviderParams{
+			BaseURL: srv.URL,
+			Credentials: &oauth.OAuthCredentials{
+				AccessToken:  expiringJWT,
+				RefreshToken: "rt_1",
+			},
+		})
+		require.NoError(t, err)
+		tp.retryDelays = []time.Duration{time.Millisecond}
+		tp.retryJitterMax = 0
+
+		tok, err := tp.GetToken(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, expiringJWT, tok)
+	})
+
+	t.Run("invalid_grant reloads credentials rotated elsewhere", func(t *testing.T) {
+		elsewhereJWT := makeTestJWT(time.Now().Add(5 * time.Minute))
+		var reloadCalls atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/auth/oauth-config":
+				_ = json.NewEncoder(w).Encode(map[string]any{"clientID": "client_amp", "apiURL": srv.URL})
+			case "/user_management/authenticate":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"token already used"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tp, err := NewTokenProvider(TokenProviderParams{
+			BaseURL: srv.URL,
+			Credentials: &oauth.OAuthCredentials{
+				AccessToken:  makeTestJWT(time.Now().Add(-1 * time.Minute)),
+				RefreshToken: "rt_old",
+			},
+			ReloadCredentials: func(_ context.Context) (*oauth.OAuthCredentials, error) {
+				if reloadCalls.Add(1) == 1 {
+					// First pre-check still sees old token (race window).
+					return &oauth.OAuthCredentials{RefreshToken: "rt_old"}, nil
+				}
+				// Post-invalid_grant reload sees winner's fresh token.
+				return &oauth.OAuthCredentials{
+					AccessToken:  elsewhereJWT,
+					RefreshToken: "rt_winner",
+				}, nil
+			},
+		})
+		require.NoError(t, err)
+		tp.retryDelays = []time.Duration{time.Millisecond}
+		tp.retryJitterMax = 0
+
+		tok, err := tp.GetToken(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, elsewhereJWT, tok)
+		require.Equal(t, int32(2), reloadCalls.Load())
+	})
+
+	t.Run("concurrent 401 ForceRefresh deduplicates single-use rotation", func(t *testing.T) {
+		staleJWT := makeTestJWT(time.Now().Add(4 * time.Minute))
+		newJWT := makeTestJWT(time.Now().Add(5 * time.Minute))
+		var refreshCalls atomic.Int32
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/auth/oauth-config":
+				_ = json.NewEncoder(w).Encode(map[string]any{"clientID": "client_amp", "apiURL": srv.URL})
+			case "/user_management/authenticate":
+				refreshCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  newJWT,
+					"refresh_token": "rt_new",
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tp, err := NewTokenProvider(TokenProviderParams{
+			BaseURL: srv.URL,
+			Credentials: &oauth.OAuthCredentials{
+				AccessToken:  staleJWT,
+				RefreshToken: "rt_old",
+			},
+		})
+		require.NoError(t, err)
+
+		tok1, err := tp.ForceRefresh(context.Background(), staleJWT)
+		require.NoError(t, err)
+		require.Equal(t, newJWT, tok1)
+
+		// Second caller arriving with the same staleJWT reuses newJWT without rotating again.
+		tok2, err := tp.ForceRefresh(context.Background(), staleJWT)
+		require.NoError(t, err)
+		require.Equal(t, newJWT, tok2)
+		require.Equal(t, int32(1), refreshCalls.Load())
+	})
+}
+
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b

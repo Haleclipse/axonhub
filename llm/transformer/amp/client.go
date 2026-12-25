@@ -240,7 +240,7 @@ func (c *Client) doAuthedJSON(ctx context.Context, method, fullURL string, bodyB
 		return 0, nil, err
 	}
 	if status == http.StatusUnauthorized {
-		if refreshed, rerr := c.Tokens.ForceRefresh(ctx); rerr == nil && refreshed != "" {
+		if refreshed, rerr := c.Tokens.ForceRefresh(ctx, tok); rerr == nil && refreshed != "" {
 			return sendOnce(refreshed)
 		}
 	}

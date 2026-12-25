@@ -26,6 +26,7 @@ import (
 
 	"github.com/samber/lo"
 
+	"github.com/looplj/axonhub/internal/authz"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/objects"
@@ -186,19 +187,24 @@ func (svc *ChannelService) buildAmpOutbound(c *ent.Channel, ch *Channel, baseURL
 		}
 	}
 
-	var onRefreshed func(context.Context, *oauth.OAuthCredentials) error
+	var (
+		onRefreshed       func(context.Context, *oauth.OAuthCredentials) error
+		reloadCredentials func(context.Context) (*oauth.OAuthCredentials, error)
+	)
 	if !staticKey && c.ID > 0 && ch.apiKeyOverride == "" {
 		onRefreshed = svc.onTokenRefreshed(c)
+		reloadCredentials = svc.ampReloadCredentials(c.ID, baseURL)
 	}
 
 	tokenProvider, err := amp.NewTokenProvider(amp.TokenProviderParams{
-		BaseURL:       baseURL,
-		ClientVersion: clientVersion,
-		Hostname:      hostname,
-		Credentials:   creds,
-		StaticKey:     staticKey,
-		HTTPClient:    httpClient,
-		OnRefreshed:   onRefreshed,
+		BaseURL:           baseURL,
+		ClientVersion:     clientVersion,
+		Hostname:          hostname,
+		Credentials:       creds,
+		StaticKey:         staticKey,
+		HTTPClient:        httpClient,
+		OnRefreshed:       onRefreshed,
+		ReloadCredentials: reloadCredentials,
 	})
 	if err != nil {
 		return nil, err
@@ -248,6 +254,25 @@ func (svc *ChannelService) buildAmpOutbound(c *ent.Channel, ch *Channel, baseURL
 	})
 }
 
+func (svc *ChannelService) ampReloadCredentials(channelID int, baseURL string) func(context.Context) (*oauth.OAuthCredentials, error) {
+	return func(ctx context.Context) (*oauth.OAuthCredentials, error) {
+		if svc == nil || channelID <= 0 {
+			return nil, nil
+		}
+		latest, err := authz.RunAsHost(ctx, svc.entFromContext(ctx), "channel-reload-amp-credentials", func(hostCtx context.Context) (*ent.Channel, error) {
+			return svc.entFromContext(hostCtx).Channel.Get(hostCtx, channelID)
+		})
+		if err != nil {
+			return nil, err
+		}
+		creds, isStatic, err := resolveAmpCredentials(latest, "", baseURL)
+		if err != nil || isStatic {
+			return nil, err
+		}
+		return creds, nil
+	}
+}
+
 func ampBuiltInModels() []ModelIdentify {
 	ids := amp.BuiltInDefaultModels()
 	out := make([]ModelIdentify, 0, len(ids))
@@ -257,7 +282,7 @@ func ampBuiltInModels() []ModelIdentify {
 	return out
 }
 
-func (f *ModelFetcher) fetchAmpModels(ctx context.Context, rawBaseURL, apiKey string, savedChannel *ent.Channel, httpClient *httpclient.HttpClient) *FetchModelsResult {
+func (f *ModelFetcher) fetchAmpModels(ctx context.Context, rawBaseURL, apiKey string, useSavedPersistence bool, savedChannel *ent.Channel, httpClient *httpclient.HttpClient) *FetchModelsResult {
 	baseURL := strings.TrimSpace(rawBaseURL)
 	if baseURL == "" {
 		baseURL = amp.DefaultBaseURL
@@ -276,17 +301,22 @@ func (f *ModelFetcher) fetchAmpModels(ctx context.Context, rawBaseURL, apiKey st
 		return &FetchModelsResult{Models: ampBuiltInModels()}
 	}
 
-	var onRefreshed func(context.Context, *oauth.OAuthCredentials) error
-	if !staticKey && savedChannel != nil && f.channelService != nil {
+	var (
+		onRefreshed       func(context.Context, *oauth.OAuthCredentials) error
+		reloadCredentials func(context.Context) (*oauth.OAuthCredentials, error)
+	)
+	if !staticKey && useSavedPersistence && savedChannel != nil && f.channelService != nil {
 		onRefreshed = f.channelService.onTokenRefreshed(savedChannel)
+		reloadCredentials = f.channelService.ampReloadCredentials(savedChannel.ID, baseURL)
 	}
 
 	tp, err := amp.NewTokenProvider(amp.TokenProviderParams{
-		BaseURL:     baseURL,
-		Credentials: creds,
-		StaticKey:   staticKey,
-		HTTPClient:  httpClient,
-		OnRefreshed: onRefreshed,
+		BaseURL:           baseURL,
+		Credentials:       creds,
+		StaticKey:         staticKey,
+		HTTPClient:        httpClient,
+		OnRefreshed:       onRefreshed,
+		ReloadCredentials: reloadCredentials,
 	})
 	if err != nil {
 		return &FetchModelsResult{
