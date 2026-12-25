@@ -185,7 +185,7 @@ func (c *Client) doAuthedJSON(ctx context.Context, method, fullURL string, bodyB
 		var bodyReader io.Reader
 		useGzip := false
 		if len(bodyBytes) > 0 {
-			if len(bodyBytes) > gzipThresholdBytes {
+			if len(bodyBytes) > gzipThresholdBytes && strings.Contains(fullURL, "/api/internal?") {
 				var buf bytes.Buffer
 				gz := gzip.NewWriter(&buf)
 				if _, err := gz.Write(bodyBytes); err != nil {

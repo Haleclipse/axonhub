@@ -71,88 +71,110 @@ type ToolDefinition struct {
 	Meta        map[string]any `json:"meta,omitempty"`
 }
 
-// ServerEvent is a parsed JSON-RPC 2.0 server notification from threadActor.
+// ServerEvent is a normalized server notification from threadActor.
 type ServerEvent struct {
-	Method string
-	Raw    json.RawMessage
+	Type string
+	Raw  json.RawMessage
 }
 
-// Usage mirrors Amp's BVe usage object inside assistant message_added events.
+// Usage mirrors Amp's BVe usage object inside delta and message_added events.
 type Usage struct {
-	Model                    string `json:"model"`
+	Model                    string `json:"model,omitempty"`
 	ReasoningEffort          string `json:"reasoningEffort,omitempty"`
-	MaxInputTokens           int64  `json:"maxInputTokens"`
-	InputTokens              int64  `json:"inputTokens"`
-	OutputTokens             int64  `json:"outputTokens"`
-	CacheCreationInputTokens *int64 `json:"cacheCreationInputTokens"`
-	CacheReadInputTokens     *int64 `json:"cacheReadInputTokens"`
-	TotalInputTokens         int64  `json:"totalInputTokens"`
+	MaxInputTokens           int64  `json:"maxInputTokens,omitempty"`
+	InputTokens              int64  `json:"inputTokens,omitempty"`
+	OutputTokens             int64  `json:"outputTokens,omitempty"`
+	CacheCreationInputTokens *int64 `json:"cacheCreationInputTokens,omitempty"`
+	CacheReadInputTokens     *int64 `json:"cacheReadInputTokens,omitempty"`
+	TotalInputTokens         int64  `json:"totalInputTokens,omitempty"`
 	ThinkingBudget           int64  `json:"thinkingBudget,omitempty"`
 	ReasoningOutputTokens    int64  `json:"reasoningOutputTokens,omitempty"`
 	Estimated                bool   `json:"estimated,omitempty"`
 }
 
-// ContentBlock represents one block inside an Amp assistant message.
+// ContentBlock represents one block inside an Amp delta or assistant message.
 type ContentBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	Thinking  string          `json:"thinking,omitempty"`
-	Signature string          `json:"signature,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
+	Type                  string          `json:"type"`
+	BlockState            string          `json:"blockState,omitempty"`
+	Text                  string          `json:"text,omitempty"`
+	Hidden                bool            `json:"hidden,omitempty"`
+	Thinking              string          `json:"thinking,omitempty"`
+	Signature             string          `json:"signature,omitempty"`
+	Data                  string          `json:"data,omitempty"` // redacted_thinking
+	ID                    string          `json:"id,omitempty"`   // tool_use
+	Name                  string          `json:"name,omitempty"` // tool_use
+	Complete              *bool           `json:"complete,omitempty"`
+	Input                 json.RawMessage `json:"input,omitempty"`
+	InputPartialJSON      *struct{ JSON string `json:"json"` } `json:"inputPartialJSON,omitempty"`
+	InputPartialJSONDelta *struct{ JSON string `json:"json"` } `json:"inputPartialJSONDelta,omitempty"`
+	Metadata              json.RawMessage `json:"metadata,omitempty"`
 }
 
-// AssistantMessage models an Amp assistant message payload.
-type AssistantMessage struct {
-	Role      string          `json:"role"`
-	MessageID string          `json:"messageId"`
-	Content   []ContentBlock  `json:"content"`
-	Usage     *Usage          `json:"usage,omitempty"`
-	State     json.RawMessage `json:"state,omitempty"`
+// DeltaEvent models Amp's real streaming "delta" notification.
+type DeltaEvent struct {
+	Type             string         `json:"type"`
+	MessageID        string         `json:"messageId"`
+	Role             string         `json:"role"`
+	Blocks           []ContentBlock `json:"blocks,omitempty"`
+	BlockIndex       int            `json:"blockIndex"`
+	ContentMode      string         `json:"contentMode,omitempty"` // "append" (default) | "snapshot"
+	State            string         `json:"state"`                 // start|generating|tool_use|complete|error|aborted
+	Usage            *Usage         `json:"usage,omitempty"`
+	ParentToolCallID string         `json:"parentToolCallId,omitempty"`
 }
 
-// MessageDeltaEvent models Amp's streaming message_delta notification.
-type MessageDeltaEvent struct {
-	Type  string `json:"type"`
-	Index int    `json:"index"`
-	Delta struct {
-		Type       string          `json:"type"`
-		Index      int             `json:"index"`
-		Text       string          `json:"text,omitempty"`
-		Thinking   string          `json:"thinking,omitempty"`
-		Signature  string          `json:"signature,omitempty"`
-		PartialJSN string          `json:"partial_json,omitempty"`
-		Block      json.RawMessage `json:"block,omitempty"`
-	} `json:"delta"`
+// ProtocolMessage models an Amp message inside message_added / message_updated events.
+type ProtocolMessage struct {
+	ThreadID        string         `json:"threadId,omitempty"`
+	Role            string         `json:"role"`
+	Content         []ContentBlock `json:"content"`
+	MessageID       string         `json:"messageId"`
+	Usage           *Usage         `json:"usage,omitempty"`
+	ParentToolUseID string         `json:"parentToolUseId,omitempty"`
+	State           *struct {
+		Type       string `json:"type"`
+		StopReason string `json:"stopReason,omitempty"`
+	} `json:"state,omitempty"`
 }
 
-// MessageAddedEvent models Amp's message_added notification.
-type MessageAddedEvent struct {
-	Type    string          `json:"type"`
-	Index   int             `json:"index"`
-	Message json.RawMessage `json:"message"`
+// MessageEvent models Amp's message_added / message_updated notifications.
+type MessageEvent struct {
+	Type            string          `json:"type"`
+	Message         ProtocolMessage `json:"message"`
+	Seq             int             `json:"seq"`
+	ParentToolUseID string          `json:"parentToolUseId,omitempty"`
 }
 
 // ToolLeaseEvent models Amp's tool_lease notification requesting local execution of a tool.
 type ToolLeaseEvent struct {
-	Type       string          `json:"type"`
-	ToolCallID string          `json:"toolCallId"`
-	ToolName   string          `json:"toolName"`
-	Args       json.RawMessage `json:"args"`
+	Type             string          `json:"type"`
+	ToolCallID       string          `json:"toolCallId"`
+	ToolName         string          `json:"toolName"`
+	Args             json.RawMessage `json:"args,omitempty"`
+	MessageID        string          `json:"messageId"`
+	ParentToolCallID string          `json:"parentToolCallId,omitempty"`
 }
 
-// StateChangedEvent models Amp's state_changed notification.
-type StateChangedEvent struct {
+// AgentStateEvent models Amp's real "agent_state" notification.
+type AgentStateEvent struct {
+	Type      string `json:"type"`
+	State     string `json:"state"`
+	MessageID string `json:"messageId,omitempty"`
+	AgentMode string `json:"agentMode,omitempty"`
+}
+
+// ErrorSetEvent models Amp's real "error_set" notification.
+type ErrorSetEvent struct {
 	Type  string `json:"type"`
-	State struct {
-		State   string `json:"state"` // idle | streaming | executing_tools | error | ...
-		Message string `json:"message,omitempty"`
-		Error   *struct {
-			Message string `json:"message"`
-			Code    string `json:"code,omitempty"`
-		} `json:"error,omitempty"`
-	} `json:"state"`
+	Seq   int    `json:"seq"`
+	Error struct {
+		Message          string `json:"message"`
+		Code             string `json:"code,omitempty"`
+		RetryAt          int64  `json:"retryAt,omitempty"`
+		Attempt          int    `json:"attempt,omitempty"`
+		ModelProvider    string `json:"modelProvider,omitempty"`
+		UpstreamProvider string `json:"upstreamProvider,omitempty"`
+	} `json:"error"`
 }
 
 // SimpleErrorEvent models Amp's error notification.
@@ -356,39 +378,59 @@ func (s *ThreadSession) readLoop() {
 			Error   *rpcError       `json:"error"`
 			Type    string          `json:"type"`
 		}
-		if err := json.Unmarshal(data, &envelope); err != nil {
-			continue
-		}
-
-		// JSON-RPC 2.0 response to a pending request.
-		if envelope.ID != "" && envelope.Method == "" {
-			s.pendingMu.Lock()
-			ch, ok := s.pending[envelope.ID]
-			if ok {
-				delete(s.pending, envelope.ID)
-			}
-			s.pendingMu.Unlock()
-			if ok {
-				ch <- rpcResponse{
-					JSONRPC: envelope.JSONRPC,
-					ID:      envelope.ID,
-					Result:  envelope.Result,
-					Error:   envelope.Error,
+		if err := json.Unmarshal(data, &envelope); err == nil {
+			// 1. JSON-RPC 2.0 response to a pending request.
+			if envelope.ID != "" && envelope.Method == "" {
+				s.pendingMu.Lock()
+				ch, ok := s.pending[envelope.ID]
+				if ok {
+					delete(s.pending, envelope.ID)
 				}
-				close(ch)
+				s.pendingMu.Unlock()
+				if ok {
+					ch <- rpcResponse{
+						JSONRPC: envelope.JSONRPC,
+						ID:      envelope.ID,
+						Result:  envelope.Result,
+						Error:   envelope.Error,
+					}
+					close(ch)
+				}
+				continue
 			}
-			continue
+
+			// 2. JSON-RPC 2.0 server notification.
+			if envelope.Method != "" {
+				s.handleServerNotification(envelope.Method, envelope.Params)
+				continue
+			}
+
+			// 3. Direct event object ({type: ...}).
+			if envelope.Type != "" {
+				s.emitEvent(ServerEvent{Type: envelope.Type, Raw: append([]byte(nil), data...)})
+				continue
+			}
 		}
 
-		// JSON-RPC 2.0 server notification.
-		if envelope.Method != "" {
-			s.handleServerNotification(envelope.Method, envelope.Params)
-			continue
-		}
-
-		// Raw typed event fallback.
-		if envelope.Type != "" {
-			s.emitEvent(ServerEvent{Method: envelope.Type, Raw: json.RawMessage(data)})
+		// 4. Array batch of events / JSON-RPC notifications.
+		var arr []json.RawMessage
+		if err := json.Unmarshal(data, &arr); err == nil {
+			for _, item := range arr {
+				var p struct {
+					JSONRPC string          `json:"jsonrpc"`
+					Method  string          `json:"method"`
+					Params  json.RawMessage `json:"params"`
+					Type    string          `json:"type"`
+				}
+				if json.Unmarshal(item, &p) != nil {
+					continue
+				}
+				if p.Method != "" {
+					s.handleServerNotification(p.Method, p.Params)
+				} else if p.Type != "" {
+					s.emitEvent(ServerEvent{Type: p.Type, Raw: append([]byte(nil), item...)})
+				}
+			}
 		}
 	}
 }
@@ -399,15 +441,21 @@ func (s *ThreadSession) handleServerNotification(method string, params json.RawM
 			Type string `json:"type"`
 		}
 		if json.Unmarshal(params, &inner) == nil && inner.Type != "" {
-			s.emitEvent(ServerEvent{Method: inner.Type, Raw: params})
+			s.emitEvent(ServerEvent{Type: inner.Type, Raw: append([]byte(nil), params...)})
 			return
 		}
 	}
-	s.emitEvent(ServerEvent{Method: method, Raw: params})
+	m := map[string]any{}
+	if len(params) > 0 {
+		_ = json.Unmarshal(params, &m)
+	}
+	m["type"] = method
+	b, _ := json.Marshal(m)
+	s.emitEvent(ServerEvent{Type: method, Raw: b})
 }
 
 func (s *ThreadSession) emitEvent(ev ServerEvent) {
-	if ev.Method == "executor_connected" {
+	if ev.Type == "executor_connected" {
 		var ec ExecutorConnectedEvent
 		if json.Unmarshal(ev.Raw, &ec) == nil {
 			s.supportsArchiveAfterTurn.Store(ec.ArchiveAfterTurn)
@@ -825,113 +873,160 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				return nil, errors.New("amp thread session closed before turn completed")
 			}
 
-			switch ev.Method {
-			case "message_delta":
-				var md MessageDeltaEvent
-				if err := json.Unmarshal(ev.Raw, &md); err != nil {
+			switch ev.Type {
+			case "delta":
+				var d DeltaEvent
+				if err := json.Unmarshal(ev.Raw, &d); err != nil {
 					continue
 				}
-				d := md.Delta
-				idx := d.Index
-				switch d.Type {
-				case "content_block_start":
-					var blk ContentBlock
-					_ = json.Unmarshal(d.Block, &blk)
-					bs := &blockState{typ: blk.Type}
+				if d.ParentToolCallID != "" {
+					continue
+				}
+				if d.MessageID != "" {
+					res.MessageID = d.MessageID
+				}
+				if d.Usage != nil {
+					res.Usage = d.Usage
+				}
+				mode := d.ContentMode
+				if mode == "" {
+					mode = "append"
+				}
+				for offset, blk := range d.Blocks {
+					idx := d.BlockIndex + offset
+					cur, exists := blocks[idx]
+					if !exists {
+						cur = &blockState{typ: blk.Type, toolIndex: -1}
+						blocks[idx] = cur
+					}
 					switch blk.Type {
 					case "text":
-						bs.text = blk.Text
-						if blk.Text != "" && cb != nil && cb.OnTextDelta != nil {
-							cb.OnTextDelta(blk.Text)
+						if blk.Hidden {
+							continue
 						}
+						cur.typ = "text"
+						var delta string
+						if mode == "snapshot" {
+							if strings.HasPrefix(blk.Text, cur.text) {
+								delta = blk.Text[len(cur.text):]
+							} else {
+								delta = blk.Text
+							}
+							cur.text = blk.Text
+						} else {
+							delta = blk.Text
+							cur.text += blk.Text
+						}
+						if delta != "" && cb != nil && cb.OnTextDelta != nil {
+							cb.OnTextDelta(delta)
+						}
+
 					case "thinking":
-						bs.thinking = blk.Thinking
-						bs.signature = blk.Signature
-						if blk.Thinking != "" && cb != nil && cb.OnThinkingDelta != nil {
-							cb.OnThinkingDelta(blk.Thinking)
+						cur.typ = "thinking"
+						var delta string
+						if mode == "snapshot" {
+							if strings.HasPrefix(blk.Thinking, cur.thinking) {
+								delta = blk.Thinking[len(cur.thinking):]
+							} else {
+								delta = blk.Thinking
+							}
+							cur.thinking = blk.Thinking
+						} else {
+							delta = blk.Thinking
+							cur.thinking += blk.Thinking
 						}
+						if blk.Signature != "" {
+							if cur.signature != blk.Signature {
+								cur.signature = blk.Signature
+								if cb != nil && cb.OnSignature != nil {
+									cb.OnSignature(blk.Signature)
+								}
+							}
+						}
+						if delta != "" && cb != nil && cb.OnThinkingDelta != nil {
+							cb.OnThinkingDelta(delta)
+						}
+
 					case "tool_use":
-						bs.toolID = blk.ID
-						bs.toolName = blk.Name
-						bs.toolIndex = nextToolIdx
-						nextToolIdx++
+						cur.typ = "tool_use"
 						gotToolUse = true
 						if blk.ID != "" {
+							cur.toolID = blk.ID
 							expectedToolIDs[blk.ID] = struct{}{}
 						}
-						if cb != nil && cb.OnToolCallDelta != nil {
-							cb.OnToolCallDelta(bs.toolIndex, bs.toolID, bs.toolName, "")
+						if blk.Name != "" {
+							cur.toolName = blk.Name
+						}
+						if cur.toolIndex < 0 && cur.toolID != "" && cur.toolName != "" {
+							cur.toolIndex = nextToolIdx
+							nextToolIdx++
+							if cb != nil && cb.OnToolCallDelta != nil {
+								cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, "")
+							}
+						}
+						if blk.InputPartialJSONDelta != nil && blk.InputPartialJSONDelta.JSON != "" {
+							delta := blk.InputPartialJSONDelta.JSON
+							cur.argsJSON += delta
+							if cur.toolIndex >= 0 && cb != nil && cb.OnToolCallDelta != nil {
+								cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, delta)
+							}
+						} else if blk.InputPartialJSON != nil && blk.InputPartialJSON.JSON != "" {
+							full := blk.InputPartialJSON.JSON
+							if strings.HasPrefix(full, cur.argsJSON) {
+								delta := full[len(cur.argsJSON):]
+								cur.argsJSON = full
+								if delta != "" && cur.toolIndex >= 0 && cb != nil && cb.OnToolCallDelta != nil {
+									cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, delta)
+								}
+							} else {
+								cur.argsJSON = full
+							}
+						} else if blk.Complete != nil && *blk.Complete && len(blk.Input) > 0 && string(blk.Input) != "null" {
+							full := string(blk.Input)
+							if cur.argsJSON == "" {
+								cur.argsJSON = full
+								if cur.toolIndex >= 0 && cb != nil && cb.OnToolCallDelta != nil {
+									cb.OnToolCallDelta(cur.toolIndex, cur.toolID, cur.toolName, full)
+								}
+							} else {
+								cur.argsJSON = full
+							}
 						}
 					}
-					blocks[idx] = bs
-
-				case "text_delta":
-					bs, ok := blocks[idx]
-					if !ok {
-						bs = &blockState{typ: "text"}
-						blocks[idx] = bs
-					}
-					bs.text += d.Text
-					if d.Text != "" && cb != nil && cb.OnTextDelta != nil {
-						cb.OnTextDelta(d.Text)
-					}
-
-				case "thinking_delta":
-					bs, ok := blocks[idx]
-					if !ok {
-						bs = &blockState{typ: "thinking"}
-						blocks[idx] = bs
-					}
-					bs.thinking += d.Thinking
-					if d.Thinking != "" && cb != nil && cb.OnThinkingDelta != nil {
-						cb.OnThinkingDelta(d.Thinking)
-					}
-
-				case "signature_delta":
-					bs, ok := blocks[idx]
-					if !ok {
-						bs = &blockState{typ: "thinking"}
-						blocks[idx] = bs
-					}
-					bs.signature += d.Signature
-					if d.Signature != "" && cb != nil && cb.OnSignature != nil {
-						cb.OnSignature(d.Signature)
-					}
-
-				case "input_json_delta":
-					bs, ok := blocks[idx]
-					if !ok {
-						bs = &blockState{typ: "tool_use", toolIndex: nextToolIdx}
-						nextToolIdx++
-						blocks[idx] = bs
-					}
-					bs.argsJSON += d.PartialJSN
-					if d.PartialJSN != "" && cb != nil && cb.OnToolCallDelta != nil {
-						cb.OnToolCallDelta(bs.toolIndex, bs.toolID, bs.toolName, d.PartialJSN)
-					}
+				}
+				if d.State == "tool_use" {
+					gotToolUse = true
+				}
+				if d.State == "aborted" {
+					res.StopReason = "cancelled"
+					buildResultFromBlocks()
+					return &res, nil
 				}
 
-			case "message_added":
-				var ma MessageAddedEvent
-				if err := json.Unmarshal(ev.Raw, &ma); err != nil {
+			case "message_added", "message_updated":
+				var me MessageEvent
+				if err := json.Unmarshal(ev.Raw, &me); err != nil {
 					continue
 				}
-				var msg AssistantMessage
-				if err := json.Unmarshal(ma.Message, &msg); err != nil || msg.Role != "assistant" {
+				if me.ParentToolUseID != "" || me.Message.Role != "assistant" {
 					continue
 				}
 				gotFinalMsg = true
-				res.MessageID = msg.MessageID
-				if msg.Usage != nil {
-					res.Usage = msg.Usage
+				if me.Message.MessageID != "" {
+					res.MessageID = me.Message.MessageID
+				}
+				if me.Message.Usage != nil {
+					res.Usage = me.Message.Usage
 				}
 
 				var textBuf, thinkBuf strings.Builder
 				var calls []ToolCallResult
-				for _, b := range msg.Content {
+				for _, b := range me.Message.Content {
 					switch b.Type {
 					case "text":
-						textBuf.WriteString(b.Text)
+						if !b.Hidden {
+							textBuf.WriteString(b.Text)
+						}
 					case "thinking":
 						thinkBuf.WriteString(b.Thinking)
 						if b.Signature != "" {
@@ -940,7 +1035,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					case "tool_use":
 						gotToolUse = true
 						argsStr := "{}"
-						if len(b.Input) > 0 {
+						if len(b.Input) > 0 && string(b.Input) != "null" {
 							argsStr = string(b.Input)
 						}
 						if b.ID != "" {
@@ -966,15 +1061,17 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					res.Thinking = thinkBuf.String()
 				}
 				if len(calls) > 0 {
+					gotToolUse = true
 					res.ToolCalls = calls
+					if len(blocks) == 0 && cb != nil && cb.OnToolCallDelta != nil {
+						for i, c := range calls {
+							cb.OnToolCallDelta(i, c.ID, c.Name, c.Args)
+						}
+					}
 				}
 
-				var st struct {
-					Type       string `json:"type"`
-					StopReason string `json:"stopReason"`
-				}
-				if json.Unmarshal(msg.State, &st) == nil && st.StopReason != "" {
-					switch st.StopReason {
+				if me.Message.State != nil && me.Message.State.StopReason != "" {
+					switch me.Message.State.StopReason {
 					case "tool_use":
 						res.StopReason = "tool_calls"
 					case "max_tokens":
@@ -984,19 +1081,34 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					}
 				}
 
-				if gotToolUse && allLeasesReceived() {
-					buildResultFromBlocks()
+				if gotToolUse || len(calls) > 0 {
 					res.StopReason = "tool_calls"
+					if allLeasesReceived() {
+						buildResultFromBlocks()
+						return &res, nil
+					}
+					if leaseWaitTimer == nil {
+						leaseWaitTimer = time.NewTimer(1500 * time.Millisecond)
+						leaseWaitCh = leaseWaitTimer.C
+					}
+				} else if me.Message.State != nil && me.Message.State.Type == "complete" {
+					buildResultFromBlocks()
+					if res.StopReason == "" {
+						res.StopReason = "stop"
+					}
 					return &res, nil
-				}
-				if gotToolUse && leaseWaitTimer == nil {
-					leaseWaitTimer = time.NewTimer(5 * time.Second)
-					leaseWaitCh = leaseWaitTimer.C
+				} else if me.Message.State != nil && me.Message.State.Type == "cancelled" {
+					buildResultFromBlocks()
+					res.StopReason = "cancelled"
+					return &res, nil
 				}
 
 			case "tool_lease":
 				var tl ToolLeaseEvent
 				if err := json.Unmarshal(ev.Raw, &tl); err != nil {
+					continue
+				}
+				if tl.ParentToolCallID != "" {
 					continue
 				}
 				res.Leases = append(res.Leases, tl)
@@ -1014,36 +1126,37 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					return &res, nil
 				}
 				if leaseWaitTimer == nil {
-					leaseWaitTimer = time.NewTimer(3 * time.Second)
+					leaseWaitTimer = time.NewTimer(1500 * time.Millisecond)
 					leaseWaitCh = leaseWaitTimer.C
 				}
 
-			case "state_changed":
-				var sc StateChangedEvent
-				if err := json.Unmarshal(ev.Raw, &sc); err != nil {
+			case "agent_state":
+				var as AgentStateEvent
+				if err := json.Unmarshal(ev.Raw, &as); err != nil {
 					continue
 				}
-				switch sc.State.State {
-				case "idle":
-					if gotFinalMsg || res.Text != "" || len(res.ToolCalls) > 0 {
-						buildResultFromBlocks()
-						if len(res.ToolCalls) > 0 {
-							res.StopReason = "tool_calls"
-						} else if res.StopReason == "" {
-							res.StopReason = "stop"
-						}
-						return &res, nil
+				if as.State == "idle" && (gotFinalMsg || res.Text != "" || len(res.ToolCalls) > 0) {
+					buildResultFromBlocks()
+					if len(res.ToolCalls) > 0 {
+						res.StopReason = "tool_calls"
+					} else if res.StopReason == "" {
+						res.StopReason = "stop"
 					}
-				case "error":
-					msg := sc.State.Message
-					if sc.State.Error != nil && sc.State.Error.Message != "" {
-						msg = sc.State.Error.Message
-					}
-					if msg == "" {
-						msg = "amp thread actor entered error state"
-					}
-					return nil, errors.New(msg)
+					return &res, nil
 				}
+
+			case "error_set":
+				var es ErrorSetEvent
+				if err := json.Unmarshal(ev.Raw, &es); err == nil {
+					if es.Error.RetryAt > 0 {
+						// Actor is auto-retrying; keep waiting unless fatal.
+						continue
+					}
+					if es.Error.Message != "" {
+						return nil, fmt.Errorf("amp actor error [%s] (provider=%s/%s): %s", es.Error.Code, es.Error.ModelProvider, es.Error.UpstreamProvider, es.Error.Message)
+					}
+				}
+				return nil, fmt.Errorf("amp actor error: %s", string(ev.Raw))
 
 			case "error":
 				var se SimpleErrorEvent
@@ -1051,6 +1164,11 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					return nil, fmt.Errorf("amp server error [%s]: %s", se.Code, se.Message)
 				}
 				return nil, fmt.Errorf("amp server error: %s", string(ev.Raw))
+
+			case "cancelled":
+				res.StopReason = "cancelled"
+				buildResultFromBlocks()
+				return &res, nil
 			}
 		}
 	}
