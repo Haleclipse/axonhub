@@ -2510,15 +2510,18 @@ func TestAmpOutbound_EphemeralBtwAndTitleAutoArchiveAndSkipMainPool(t *testing.T
 func TestIsSystemEnvelopeOnlyAndHandoffEphemeral(t *testing.T) {
 	require.True(t, isSystemEnvelopeOnly("<system-reminder> 9 todo items still open. </system-reminder>"))
 	require.True(t, isSystemEnvelopeOnly("<system-notice> Background job sh-5 completed. </system-notice>"))
-	require.True(t, isSystemEnvelopeOnly("<system-reminder>A</system-reminder>\n\n<system-notice>B\nline2</system-notice>"))
+	require.True(t, isSystemEnvelopeOnly("<irc> Incoming IRC message from agent `17172`: ACK </irc>"))
+	require.True(t, isSystemEnvelopeOnly("<system-reminder>A</system-reminder>\n\n<system-notice>B\nline2</system-notice>\n\n<irc>C</irc>"))
 
 	require.False(t, isSystemEnvelopeOnly(""))
 	require.False(t, isSystemEnvelopeOnly("   "))
 	require.False(t, isSystemEnvelopeOnly("actually stop and check foo.go"))
 	require.False(t, isSystemEnvelopeOnly("<system-reminder>state</system-reminder>\n\nactually stop"))
+	require.False(t, isSystemEnvelopeOnly("<irc>Incoming</irc>\n\nhuman reply"))
 	require.False(t, isSystemEnvelopeOnly("<system-reminder>Ephemeral</system-reminder>\n\n<btw>question</btw>"))
 	require.False(t, isSystemEnvelopeOnly("<critical>Write a handoff document for another instance of yourself.</critical>"))
 	require.False(t, isSystemEnvelopeOnly("<system-reminder>unclosed"))
+	require.False(t, isSystemEnvelopeOnly("<irc>unclosed"))
 
 	require.True(t, isEphemeralAuxRequest(&ampChatRequest{
 		Messages: []ampMessage{
@@ -2680,6 +2683,7 @@ func TestToolResultWithSystemReminderReusesLiveThreadAndFoldsNotice(t *testing.T
 			{Role: "tool", ToolCallID: lo.ToPtr("TU-remind0000000000000001"), Content: llm.MessageContent{Content: lo.ToPtr("main.go")}},
 			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<system-reminder> 9 todo items still open. </system-reminder>")}},
 			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<system-notice> Background job sh-5 completed. </system-notice>")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<irc> Incoming IRC message from agent 17172: synced. </irc>")}},
 		},
 	})
 	require.NoError(t, err)
@@ -2690,12 +2694,12 @@ func TestToolResultWithSystemReminderReusesLiveThreadAndFoldsNotice(t *testing.T
 	require.Contains(t, string(resp2.Body), "Tool done and todo noted.")
 	require.Equal(t, "reused", hdr2.Get("X-Amp-Session-Mode"))
 	require.Equal(t, threadID, hdr2.Get("X-Amp-Thread-Id"))
-	require.Equal(t, int32(1), createCalls.Load(), "trailing <system-reminder>/<system-notice> after tool_result must NOT split thread")
+	require.Equal(t, int32(1), createCalls.Load(), "trailing <system-reminder>/<system-notice>/<irc> after tool_result must NOT split thread")
 	require.Equal(t, int32(1), appendCalls.Load(), "must fold notice into SendToolResult without queuing an extra append_user_msg")
 
 	mu.Lock()
 	require.Len(t, toolResultTexts, 1)
-	require.Equal(t, "main.go\n\n<system-reminder> 9 todo items still open. </system-reminder>\n\n<system-notice> Background job sh-5 completed. </system-notice>", toolResultTexts[0])
+	require.Equal(t, "main.go\n\n<system-reminder> 9 todo items still open. </system-reminder>\n\n<system-notice> Background job sh-5 completed. </system-notice>\n\n<irc> Incoming IRC message from agent 17172: synced. </irc>", toolResultTexts[0])
 	mu.Unlock()
 
 	// Turn 3: omp strips ephemeral reminder/notice from Turn 2 history when sending next user follow-up ->
@@ -2728,6 +2732,139 @@ func TestToolResultWithSystemReminderReusesLiveThreadAndFoldsNotice(t *testing.T
 	require.Equal(t, "reused", hdr3.Get("X-Amp-Session-Mode"))
 	require.Equal(t, threadID, hdr3.Get("X-Amp-Thread-Id"))
 	require.Equal(t, int32(1), createCalls.Load(), "all 3 turns must stay in 1 single Amp thread")
+}
+
+func TestThreadPool_EvictPendingToolThreadCancelsBeforeClose(t *testing.T) {
+	var (
+		threadSeq   atomic.Int32
+		cancelCalls atomic.Int32
+		mu          sync.Mutex
+		cancelledID []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			n := threadSeq.Add(1)
+			tid := "T-01a2ad00-0000-7000-8000-00000000005" + string(rune('0'+n))
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: tid, WSToken: "ws_50"})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			tid := r.URL.Query().Get("rvt-key")
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string          `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				if rpc.Method == "client_cancel" {
+					cancelCalls.Add(1)
+					mu.Lock()
+					cancelledID = append(cancelledID, tid)
+					mu.Unlock()
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+				if rpc.Method == "client_append_user_msg" {
+					if strings.HasSuffix(tid, "1") {
+						// Thread 1 pauses on a pending tool lease.
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-c1",
+									"content": []map[string]any{
+										{"type": "tool_use", "id": "TU-cancel0000000000000001", "name": "wait", "input": map[string]any{"seconds": 60}},
+									},
+									"state": map[string]any{"type": "complete", "stopReason": "tool_use"},
+								},
+							},
+						}))
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "tool_lease",
+							"params": map[string]any{"toolCallId": "TU-cancel0000000000000001", "toolName": "wait"},
+						}))
+					} else {
+						// Thread 2 finishes cleanly with no pending tools.
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-c2",
+									"content":   []map[string]any{{"type": "text", "text": "idle reply"}},
+									"state":     map[string]any{"type": "complete"},
+								},
+							},
+						}))
+					}
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	pool := NewThreadPool()
+	defer pool.Close()
+	out, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:       srv.URL,
+		TokenProvider: tp,
+		ThreadPool:    pool,
+	})
+	require.NoError(t, err)
+	exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+
+	// Thread 1: ends with a pending tool lease.
+	req1, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:    "openai/gpt-6.3-astra",
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("wait a bit")}}},
+		Tools:    []llm.Tool{{Type: "function", Function: llm.Function{Name: "wait", Parameters: json.RawMessage(`{"type":"object"}`)}}},
+	})
+	require.NoError(t, err)
+	var hdr1 http.Header
+	req1.OnResponseHeaders = func(_ context.Context, h http.Header) { hdr1 = h.Clone() }
+	_, err = exec.Do(context.Background(), req1)
+	require.NoError(t, err)
+	pendingTID := hdr1.Get("X-Amp-Thread-Id")
+
+	// Thread 2: ends idle with no pending tool calls.
+	req2, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:    "openai/gpt-6.3-astra",
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("just say hi")}}},
+	})
+	require.NoError(t, err)
+	_, err = exec.Do(context.Background(), req2)
+	require.NoError(t, err)
+
+	// Trigger idle TTL eviction across both threads.
+	pool.evictExpired(time.Now().Add(defaultPoolIdleTTL + time.Minute))
+
+	require.Equal(t, int32(1), cancelCalls.Load(), "only the thread with pending tool leases should send client_cancel on eviction")
+	mu.Lock()
+	require.Equal(t, []string{pendingTID}, cancelledID)
+	mu.Unlock()
 }
 
 func mustJSON(v any) []byte {

@@ -549,7 +549,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 					submittedToolIDs[tm.ToolCallID] = struct{}{}
 				}
 				if len(matchingTools) > 0 {
-					// Fold trailing text-only <system-reminder>/<system-notice> envelopes into the last
+					// Fold trailing text-only <system-reminder>/<system-notice>/<irc> envelopes into the last
 					// tool result so the live thread receives the notice in the same turn without splitting
 					// or queuing a phantom follow-up turn.
 					if mergedUser, ok := mergeAmpUserMessages(trail); ok && len(mergedUser.Images) == 0 && mergedUser.Text != "" {

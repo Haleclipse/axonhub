@@ -26,10 +26,11 @@ import (
 )
 
 const (
-	defaultPoolIdleTTL      = 30 * time.Minute
-	defaultPoolEvictTick    = 1 * time.Minute
-	defaultPoolMaxEntries   = 128
-	defaultPoolArchiveDelay = 5 * time.Second
+	defaultPoolIdleTTL       = 30 * time.Minute
+	defaultPoolEvictTick     = 1 * time.Minute
+	defaultPoolMaxEntries    = 128
+	defaultPoolArchiveDelay  = 5 * time.Second
+	defaultPoolCancelTimeout = 2 * time.Second
 )
 
 // PooledThread represents one threadActor session reusable across turns.
@@ -254,10 +255,11 @@ func (p *ThreadPool) checkout(model, systemPrompt, toolSig, sessionKey string, c
 	)
 
 	// Tier 1: Direct pending tool_call ID match (most reliable for agent tool loops).
-	// Allow trailing text-only <system-reminder>/<system-notice> envelopes after tool results
-	// (e.g. omp todo reminders or background job completion notices), which outbound.go folds
-	// into the last SendToolResult so the live thread stays unbroken. Genuine user interjections
-	// or image attachments after tool results still skip reuse so cold-start /import delivers them atomically.
+	// Allow trailing text-only <system-reminder>/<system-notice>/<irc> envelopes after tool results
+	// (e.g. omp todo reminders, background job completion notices, or inter-agent IRC notifications),
+	// which outbound.go folds into the last SendToolResult so the live thread stays unbroken.
+	// Genuine user interjections or image attachments after tool results still skip reuse so
+	// cold-start /import delivers them atomically.
 	lastAssistantIdx := -1
 	for i := len(conv) - 1; i >= 0; i-- {
 		if conv[i].Role == "assistant" {
@@ -444,6 +446,7 @@ func (pt *PooledThread) closeSession(archive bool) {
 	pt.mu.Lock()
 	sess := pt.session
 	client := pt.client
+	hasPendingTools := len(pt.pendingToolIDs) > 0
 	pt.session = nil
 	pt.mu.Unlock()
 
@@ -451,6 +454,17 @@ func (pt *PooledThread) closeSession(archive bool) {
 		return
 	}
 	tid := sess.ThreadID()
+	// If the evicted thread is still paused waiting on a local tool lease, send client_cancel
+	// before disconnecting so Amp transitions out of "Running tool / Reconnect Amp CLI" cleanly.
+	if hasPendingTools {
+		select {
+		case <-sess.Done():
+		default:
+			cctx, cancel := context.WithTimeout(context.Background(), defaultPoolCancelTimeout)
+			_ = sess.Cancel(cctx)
+			cancel()
+		}
+	}
 	_ = sess.Close()
 	if archive && client != nil && tid != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultPoolArchiveDelay)

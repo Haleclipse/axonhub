@@ -795,7 +795,8 @@ func isEphemeralAuxRequest(req *ampChatRequest) bool {
 }
 
 // isSystemEnvelopeOnly reports whether text consists solely of one or more
-// <system-reminder>...</system-reminder> and/or <system-notice>...</system-notice> blocks.
+// <system-reminder>...</system-reminder>, <system-notice>...</system-notice>,
+// and/or <irc>...</irc> blocks.
 func isSystemEnvelopeOnly(text string) bool {
 	s := strings.TrimSpace(text)
 	if s == "" {
@@ -810,6 +811,8 @@ func isSystemEnvelopeOnly(text string) bool {
 			closeTag = "</system-reminder>"
 		case strings.HasPrefix(lower, "<system-notice>"):
 			closeTag = "</system-notice>"
+		case strings.HasPrefix(lower, "<irc>"):
+			closeTag = "</irc>"
 		default:
 			return false
 		}
