@@ -548,6 +548,19 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 					matchingTools = append(matchingTools, tm)
 					submittedToolIDs[tm.ToolCallID] = struct{}{}
 				}
+				if len(matchingTools) > 0 {
+					// Fold trailing text-only <system-reminder>/<system-notice> envelopes into the last
+					// tool result so the live thread receives the notice in the same turn without splitting
+					// or queuing a phantom follow-up turn.
+					if mergedUser, ok := mergeAmpUserMessages(trail); ok && len(mergedUser.Images) == 0 && mergedUser.Text != "" {
+						lastIdx := len(matchingTools) - 1
+						if matchingTools[lastIdx].Text != "" {
+							matchingTools[lastIdx].Text += "\n\n" + mergedUser.Text
+						} else {
+							matchingTools[lastIdx].Text = mergedUser.Text
+						}
+					}
+				}
 			}
 
 			dispatchReusedOnce := func() error {
@@ -774,6 +787,9 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		updatedConv[len(chatReq.Messages)] = assistantMsg
 		if chatReq.SessionKey != "" {
 			pt.sessionKey = chatReq.SessionKey
+		}
+		if toolSig != "" {
+			pt.toolSig = toolSig
 		}
 		pt.msgCount = len(updatedConv)
 		pt.lastMsgHash = canonicalMessageHash(assistantMsg)

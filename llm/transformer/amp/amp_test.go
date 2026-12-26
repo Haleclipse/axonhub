@@ -2507,6 +2507,229 @@ func TestAmpOutbound_EphemeralBtwAndTitleAutoArchiveAndSkipMainPool(t *testing.T
 	require.Equal(t, mainTID, mainHdr2.Get("X-Amp-Thread-Id"))
 }
 
+func TestIsSystemEnvelopeOnlyAndHandoffEphemeral(t *testing.T) {
+	require.True(t, isSystemEnvelopeOnly("<system-reminder> 9 todo items still open. </system-reminder>"))
+	require.True(t, isSystemEnvelopeOnly("<system-notice> Background job sh-5 completed. </system-notice>"))
+	require.True(t, isSystemEnvelopeOnly("<system-reminder>A</system-reminder>\n\n<system-notice>B\nline2</system-notice>"))
+
+	require.False(t, isSystemEnvelopeOnly(""))
+	require.False(t, isSystemEnvelopeOnly("   "))
+	require.False(t, isSystemEnvelopeOnly("actually stop and check foo.go"))
+	require.False(t, isSystemEnvelopeOnly("<system-reminder>state</system-reminder>\n\nactually stop"))
+	require.False(t, isSystemEnvelopeOnly("<system-reminder>Ephemeral</system-reminder>\n\n<btw>question</btw>"))
+	require.False(t, isSystemEnvelopeOnly("<critical>Write a handoff document for another instance of yourself.</critical>"))
+	require.False(t, isSystemEnvelopeOnly("<system-reminder>unclosed"))
+
+	require.True(t, isEphemeralAuxRequest(&ampChatRequest{
+		Messages: []ampMessage{
+			{Role: "user", Text: "<critical> Write a handoff document for another instance of yourself. </critical>"},
+		},
+	}))
+}
+
+func TestToolResultWithSystemReminderReusesLiveThreadAndFoldsNotice(t *testing.T) {
+	const threadID = "T-01a2ad00-0000-7000-8000-000000000040"
+	var (
+		createCalls     atomic.Int32
+		appendCalls     atomic.Int32
+		mu              sync.Mutex
+		toolResultTexts []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			createCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: threadID, WSToken: "ws_40"})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string          `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+				switch rpc.Method {
+				case "client_append_user_msg":
+					n := appendCalls.Add(1)
+					if n == 1 {
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-r1",
+									"content": []map[string]any{
+										{"type": "tool_use", "id": "TU-remind0000000000000001", "name": "bash", "input": map[string]any{"cmd": "ls"}},
+									},
+									"state": map[string]any{"type": "complete", "stopReason": "tool_use"},
+								},
+							},
+						}))
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "tool_lease",
+							"params": map[string]any{"toolCallId": "TU-remind0000000000000001", "toolName": "bash"},
+						}))
+					} else {
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-r3",
+									"content":   []map[string]any{{"type": "text", "text": "Continued on same thread."}},
+									"state":     map[string]any{"type": "complete"},
+								},
+							},
+						}))
+					}
+				case "executor_tool_result":
+					var p struct {
+						Run struct {
+							Result string `json:"result"`
+						} `json:"run"`
+					}
+					_ = json.Unmarshal(rpc.Params, &p)
+					mu.Lock()
+					toolResultTexts = append(toolResultTexts, p.Run.Result)
+					mu.Unlock()
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "message_added",
+						"params": map[string]any{
+							"message": map[string]any{
+								"role":      "assistant",
+								"messageId": "M-r2",
+								"content":   []map[string]any{{"type": "text", "text": "Tool done and todo noted."}},
+								"state":     map[string]any{"type": "complete"},
+							},
+						},
+					}))
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	pool := NewThreadPool()
+	defer pool.Close()
+	out, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:       srv.URL,
+		TokenProvider: tp,
+		ThreadPool:    pool,
+	})
+	require.NoError(t, err)
+	exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+
+	tools := []llm.Tool{{
+		Type:     "function",
+		Function: llm.Function{Name: "bash", Parameters: json.RawMessage(`{"type":"object"}`)},
+	}}
+
+	// Turn 1: creates thread and triggers bash tool call.
+	req1, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:          "openai/gpt-6.3-astra",
+		PromptCacheKey: lo.ToPtr("omp-remind-sess"),
+		Tools:          tools,
+		Messages:       []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("list files")}}},
+	})
+	require.NoError(t, err)
+	var hdr1 http.Header
+	req1.OnResponseHeaders = func(_ context.Context, h http.Header) { hdr1 = h.Clone() }
+	_, err = exec.Do(context.Background(), req1)
+	require.NoError(t, err)
+	require.Equal(t, "new", hdr1.Get("X-Amp-Session-Mode"))
+
+	// Turn 2: returns tool result PLUS trailing omp <system-reminder> and <system-notice> -> MUST reuse live thread!
+	req2, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:          "openai/gpt-6.3-astra",
+		PromptCacheKey: lo.ToPtr("omp-remind-sess"),
+		Tools:          tools,
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("list files")}},
+			{
+				Role: "assistant",
+				ToolCalls: []llm.ToolCall{{
+					ID:       "TU-remind0000000000000001",
+					Type:     "function",
+					Function: llm.FunctionCall{Name: "bash", Arguments: `{"cmd":"ls"}`},
+				}},
+			},
+			{Role: "tool", ToolCallID: lo.ToPtr("TU-remind0000000000000001"), Content: llm.MessageContent{Content: lo.ToPtr("main.go")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<system-reminder> 9 todo items still open. </system-reminder>")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<system-notice> Background job sh-5 completed. </system-notice>")}},
+		},
+	})
+	require.NoError(t, err)
+	var hdr2 http.Header
+	req2.OnResponseHeaders = func(_ context.Context, h http.Header) { hdr2 = h.Clone() }
+	resp2, err := exec.Do(context.Background(), req2)
+	require.NoError(t, err)
+	require.Contains(t, string(resp2.Body), "Tool done and todo noted.")
+	require.Equal(t, "reused", hdr2.Get("X-Amp-Session-Mode"))
+	require.Equal(t, threadID, hdr2.Get("X-Amp-Thread-Id"))
+	require.Equal(t, int32(1), createCalls.Load(), "trailing <system-reminder>/<system-notice> after tool_result must NOT split thread")
+	require.Equal(t, int32(1), appendCalls.Load(), "must fold notice into SendToolResult without queuing an extra append_user_msg")
+
+	mu.Lock()
+	require.Len(t, toolResultTexts, 1)
+	require.Equal(t, "main.go\n\n<system-reminder> 9 todo items still open. </system-reminder>\n\n<system-notice> Background job sh-5 completed. </system-notice>", toolResultTexts[0])
+	mu.Unlock()
+
+	// Turn 3: omp strips ephemeral reminder/notice from Turn 2 history when sending next user follow-up ->
+	// Tier 4 MUST still reuse the same thread via matching preceding assistant hash!
+	req3, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:          "openai/gpt-6.3-astra",
+		PromptCacheKey: lo.ToPtr("omp-remind-sess"),
+		Tools:          tools,
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("list files")}},
+			{
+				Role: "assistant",
+				ToolCalls: []llm.ToolCall{{
+					ID:       "TU-remind0000000000000001",
+					Type:     "function",
+					Function: llm.FunctionCall{Name: "bash", Arguments: `{"cmd":"ls"}`},
+				}},
+			},
+			{Role: "tool", ToolCallID: lo.ToPtr("TU-remind0000000000000001"), Content: llm.MessageContent{Content: lo.ToPtr("main.go")}},
+			{Role: "assistant", Content: llm.MessageContent{Content: lo.ToPtr("Tool done and todo noted.")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("now run tests")}},
+		},
+	})
+	require.NoError(t, err)
+	var hdr3 http.Header
+	req3.OnResponseHeaders = func(_ context.Context, h http.Header) { hdr3 = h.Clone() }
+	resp3, err := exec.Do(context.Background(), req3)
+	require.NoError(t, err)
+	require.Contains(t, string(resp3.Body), "Continued on same thread.")
+	require.Equal(t, "reused", hdr3.Get("X-Amp-Session-Mode"))
+	require.Equal(t, threadID, hdr3.Get("X-Amp-Thread-Id"))
+	require.Equal(t, int32(1), createCalls.Load(), "all 3 turns must stay in 1 single Amp thread")
+}
+
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b

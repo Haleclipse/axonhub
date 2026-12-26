@@ -736,12 +736,15 @@ func isEphemeralAuxRequest(req *ampChatRequest) bool {
 	}
 	lowerUser := strings.ToLower(lastUserText)
 
-	// Side-channel /btw and composer-prediction requests are ephemeral even when carrying read-only tools or history.
+	// Side-channel /btw, composer-prediction, and compaction handoff requests are ephemeral
+	// even when carrying read-only tools or multi-turn conversation history.
 	if strings.Contains(lowerSys, "ephemeral side-channel turn") ||
 		strings.Contains(lowerUser, "ephemeral side-channel turn") ||
 		(strings.Contains(lowerUser, "<btw>") && strings.Contains(lowerUser, "</btw>")) ||
 		strings.Contains(lowerUser, "<composer-prediction>") ||
-		strings.Contains(lowerSys, "composer-prediction") {
+		strings.Contains(lowerSys, "composer-prediction") ||
+		strings.Contains(lowerUser, "write a handoff document for another instance") ||
+		strings.Contains(lowerSys, "write a handoff document for another instance") {
 		return true
 	}
 
@@ -789,4 +792,33 @@ func isEphemeralAuxRequest(req *ampChatRequest) bool {
 	}
 
 	return false
+}
+
+// isSystemEnvelopeOnly reports whether text consists solely of one or more
+// <system-reminder>...</system-reminder> and/or <system-notice>...</system-notice> blocks.
+func isSystemEnvelopeOnly(text string) bool {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return false
+	}
+	found := false
+	for len(s) > 0 {
+		lower := strings.ToLower(s)
+		var closeTag string
+		switch {
+		case strings.HasPrefix(lower, "<system-reminder>"):
+			closeTag = "</system-reminder>"
+		case strings.HasPrefix(lower, "<system-notice>"):
+			closeTag = "</system-notice>"
+		default:
+			return false
+		}
+		endIdx := strings.Index(lower, closeTag)
+		if endIdx < 0 {
+			return false
+		}
+		found = true
+		s = strings.TrimSpace(s[endIdx+len(closeTag):])
+	}
+	return found
 }

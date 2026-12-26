@@ -254,9 +254,10 @@ func (p *ThreadPool) checkout(model, systemPrompt, toolSig, sessionKey string, c
 	)
 
 	// Tier 1: Direct pending tool_call ID match (most reliable for agent tool loops).
-	// Require trail to contain only tool results (no trailing user interjection); if a user
-	// interjection follows tool results, skip reuse so cold-start /import delivers [tool_result..., user]
-	// atomically without dropping the user message or queuing a second turn.
+	// Allow trailing text-only <system-reminder>/<system-notice> envelopes after tool results
+	// (e.g. omp todo reminders or background job completion notices), which outbound.go folds
+	// into the last SendToolResult so the live thread stays unbroken. Genuine user interjections
+	// or image attachments after tool results still skip reuse so cold-start /import delivers them atomically.
 	lastAssistantIdx := -1
 	for i := len(conv) - 1; i >= 0; i-- {
 		if conv[i].Role == "assistant" {
@@ -266,12 +267,15 @@ func (p *ThreadPool) checkout(model, systemPrompt, toolSig, sessionKey string, c
 	}
 	if lastAssistantIdx >= 0 && lastAssistantIdx < len(conv)-1 {
 		candidateTrail := conv[lastAssistantIdx+1:]
-		if trailOnlyTools(candidateTrail) {
+		if trailToolsWithOptionalSystemEnvelopes(candidateTrail) {
 			for _, tm := range candidateTrail {
-				if tm.ToolCallID == "" {
+				if tm.Role != "tool" || tm.ToolCallID == "" {
 					continue
 				}
-				if cand, ok := p.byToolID[tm.ToolCallID]; ok && cand.model == model && cand.ephemeral == ephemeral {
+				if cand, ok := p.byToolID[tm.ToolCallID]; ok &&
+					cand.model == model &&
+					cand.ephemeral == ephemeral &&
+					(cand.toolSig == "" || toolSig != "") {
 					p.unlinkLocked(cand)
 					pt = cand
 					trail = candidateTrail
@@ -287,7 +291,7 @@ func (p *ThreadPool) checkout(model, systemPrompt, toolSig, sessionKey string, c
 		// Tier 2: Exact prefix match (model + system + toolSig + canonical messages).
 		for prefixLen := len(conv) - 1; prefixLen >= 1; prefixLen-- {
 			candidateTrail := conv[prefixLen:]
-			if !trailOnlyUsers(candidateTrail) && !trailOnlyTools(candidateTrail) {
+			if !trailOnlyUsers(candidateTrail) && !trailToolsWithOptionalSystemEnvelopes(candidateTrail) {
 				break
 			}
 			key := conversationKey(model, systemPrompt, toolSig, conv[:prefixLen])
@@ -296,7 +300,7 @@ func (p *ThreadPool) checkout(model, systemPrompt, toolSig, sessionKey string, c
 				continue
 			}
 			if len(cand.indexedTools) > 0 {
-				if !trailOnlyTools(candidateTrail) || !trailMatchesPendingTool(candidateTrail, cand.pendingToolIDs) {
+				if !trailToolsWithOptionalSystemEnvelopes(candidateTrail) || !trailMatchesPendingTool(candidateTrail, cand.pendingToolIDs) {
 					continue
 				}
 			} else if !trailOnlyUsers(candidateTrail) {
@@ -332,21 +336,31 @@ func (p *ThreadPool) checkout(model, systemPrompt, toolSig, sessionKey string, c
 	}
 
 	// Tier 4: Explicit client session key (prompt_cache_key / session_id) for multi-turn continuations.
-	// Require exact toolSig equality, strictly advancing user-only trail, and matching immediately
-	// preceding assistant message hash so compacted/branched/side-channel sessions cannot drift.
+	// Require exact toolSig equality, a trailing user turn, and matching immediately preceding
+	// assistant message hash so compacted/branched/side-channel sessions cannot drift while still
+	// tolerating clients that drop earlier ephemeral <system-reminder> messages on replay.
 	if pt == nil && !ephemeral && sessionKey != "" {
 		if cand, ok := p.bySession[sessionIndexKey(model, sessionKey)]; ok &&
 			!cand.ephemeral &&
 			len(cand.indexedTools) == 0 &&
-			cand.toolSig == toolSig &&
-			cand.msgCount > 0 &&
-			cand.msgCount < len(conv) {
-			candidateTrail := conv[cand.msgCount:]
-			if trailOnlyUsers(candidateTrail) &&
-				(cand.lastMsgHash == "" || canonicalMessageHash(conv[cand.msgCount-1]) == cand.lastMsgHash) {
-				p.unlinkLocked(cand)
-				pt = cand
-				trail = candidateTrail
+			cand.toolSig == toolSig {
+			if cand.lastMsgHash != "" {
+				if len(conv) >= 2 &&
+					conv[len(conv)-1].Role == "user" &&
+					conv[len(conv)-2].Role == "assistant" &&
+					canonicalMessageHash(conv[len(conv)-2]) == cand.lastMsgHash &&
+					(cand.msgCount == 0 || len(conv) >= cand.msgCount-2) {
+					p.unlinkLocked(cand)
+					pt = cand
+					trail = conv[len(conv)-1:]
+				}
+			} else if cand.msgCount > 0 && cand.msgCount < len(conv) {
+				candidateTrail := conv[cand.msgCount:]
+				if trailOnlyUsers(candidateTrail) {
+					p.unlinkLocked(cand)
+					pt = cand
+					trail = candidateTrail
+				}
 			}
 		}
 	}
@@ -483,12 +497,23 @@ func trailOnlyUsers(trail []ampMessage) bool {
 	return true
 }
 
-func trailOnlyTools(trail []ampMessage) bool {
-	if len(trail) == 0 {
+func trailToolsWithOptionalSystemEnvelopes(trail []ampMessage) bool {
+	if len(trail) == 0 || trail[0].Role != "tool" {
 		return false
 	}
+	seenUser := false
 	for _, m := range trail {
-		if m.Role != "tool" {
+		switch m.Role {
+		case "tool":
+			if seenUser {
+				return false
+			}
+		case "user":
+			if len(m.Images) > 0 || !isSystemEnvelopeOnly(m.Text) {
+				return false
+			}
+			seenUser = true
+		default:
 			return false
 		}
 	}
