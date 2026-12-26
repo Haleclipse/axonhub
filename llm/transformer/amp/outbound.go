@@ -14,6 +14,8 @@
 //   真正发往上游由 ampExecutor 走 RivetKit threadActor WebSocket。
 //   合成 X-Amp-* 响应头通过 req.OnResponseHeaders 写入，线程建立时即先写一次，确保失败记录也能拿到 Thread URL。
 //   threadDisplayCostInfo 与 context-analysis 仅在首轮/本轮推理结束后短超时拉取，绝不阻塞下游流式增量。
+//   POST /import 末尾为 role:user（含 [tool_result..., user?]）时 Amp 会在 bootstrap 后自动启动推理，
+//   此时禁止调用 DrainStaleEvents 或补发合成 client_append_user_msg，以免产生排队幽灵轮次与错位回复。
 
 package amp
 
@@ -340,6 +342,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	}
 
 	toolSig := computeToolSignature(chatReq.Tools)
+	ephemeral := isEphemeralAuxRequest(&chatReq)
 	hostname := chatReq.Environment.Hostname
 	wsPath := chatReq.Environment.WorkingDirectory
 	projectDisplay := chatReq.Environment.ProjectDisplay
@@ -347,10 +350,10 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		hostname, wsPath, projectDisplay = ResolveBootstrapEnv(e.transformer.hostname, e.transformer.workspaceBase, time.Now())
 	}
 
-	pt, trail, reused := e.transformer.pool.Checkout(chatReq.Model, chatReq.SystemPrompt, toolSig, chatReq.SessionKey, chatReq.Messages)
+	pt, trail, reused := e.transformer.pool.checkout(chatReq.Model, chatReq.SystemPrompt, toolSig, chatReq.SessionKey, chatReq.Messages, ephemeral)
 	sessionMode := "new"
 	importedHistory := false
-	importedEndsWithTool := false
+	importedAutoStarts := false
 	reattachedThisTurn := false
 
 	ta := buildAmpThreadAgent(&chatReq)
@@ -417,10 +420,29 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		// Cold-start multi-turn history: natively import prior turns via POST /import.
 		resumeVersion := 0
 		if len(chatReq.Messages) > 1 {
-			endsWithTool := chatReq.Messages[len(chatReq.Messages)-1].Role == "tool"
-			toImport := chatReq.Messages[:len(chatReq.Messages)-1]
-			if endsWithTool {
+			lastMsg := chatReq.Messages[len(chatReq.Messages)-1]
+			prevMsg := chatReq.Messages[len(chatReq.Messages)-2]
+			var toImport []ampMessage
+			switch {
+			case lastMsg.Role == "user" && prevMsg.Role == "assistant":
+				// Safe split: toImport ends strictly on "assistant", so Amp does NOT
+				// auto-start inference during POST /import; we then send lastMsg via
+				// client_append_user_msg (which also supports native archiveAfterTurn).
+				toImport = chatReq.Messages[:len(chatReq.Messages)-1]
+				importedAutoStarts = false
+			case lastMsg.Role == "tool" || (lastMsg.Role == "user" && prevMsg.Role == "tool"):
+				// Trailing tool_result (optionally followed by a user interjection or /btw prompt):
+				// import the full conversation so buildImportMessages merges trailing [tool_result..., user?]
+				// into ONE Amp user message. Amp automatically starts inference upon executor bootstrap,
+				// so we must neither drain early deltas nor send a duplicate/synthetic append_user_msg.
 				toImport = chatReq.Messages
+				importedAutoStarts = true
+			case lastMsg.Role == "assistant":
+				toImport = chatReq.Messages
+				importedAutoStarts = false
+			default:
+				toImport = chatReq.Messages
+				importedAutoStarts = true
 			}
 			if importMsgs, ok := buildImportMessages(toImport); ok && len(importMsgs) > 0 {
 				status, respBody, ierr := client.ImportThreadMessages(ctx, creds, map[string]any{
@@ -431,10 +453,16 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				})
 				if ierr == nil && status >= 200 && status < 300 {
 					importedHistory = true
-					importedEndsWithTool = endsWithTool
 					resumeVersion = len(importMsgs)
+					var importResp struct {
+						ImportedMessages int `json:"importedMessages"`
+					}
+					if json.Unmarshal(respBody, &importResp) == nil && importResp.ImportedMessages > 0 {
+						resumeVersion = importResp.ImportedMessages
+					}
 					sessionMode = "imported"
 				} else {
+					importedAutoStarts = false
 					snippet := strings.TrimSpace(string(respBody))
 					if len(snippet) > 200 {
 						snippet = snippet[:200] + "..."
@@ -446,6 +474,8 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 						"body", snippet,
 					)
 				}
+			} else {
+				importedAutoStarts = false
 			}
 		}
 
@@ -467,7 +497,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			_ = sess.Close()
 			return nil, fmt.Errorf("amp client_resume failed: %w", err)
 		}
-		if importedHistory {
+		if importedHistory && !importedAutoStarts {
 			_ = sess.DrainStaleEvents(ctx, nil)
 		}
 		if chatReq.Temperature != nil {
@@ -487,6 +517,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			hostname:       hostname,
 			workspacePath:  wsPath,
 			projectDisplay: projectDisplay,
+			ephemeral:      ephemeral,
 			pendingToolIDs: make(map[string]struct{}),
 			lastUsed:       time.Now(),
 		}
@@ -499,6 +530,9 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	created := time.Now().Unix()
 
 	// Dispatch the next turn into threadActor (with one automatic re-attach retry if a live pooled WS just closed).
+	// For tool-less ephemeral turns sent via client_append_user_msg, delegate archival directly to Amp via archiveAfterTurn.
+	archiveViaRPC := ephemeral && len(chatReq.Tools) == 0
+	archivedByRPC := false
 	submittedToolIDs := make(map[string]struct{})
 	dispatchErr := func() error {
 		if reused {
@@ -528,19 +562,18 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 					}
 					return nil
 				}
-				var lastUser *ampMessage
-				for i := len(trail) - 1; i >= 0; i-- {
-					if trail[i].Role == "user" {
-						lastUser = &trail[i]
-						break
+				if mergedUser, ok := mergeAmpUserMessages(trail); ok {
+					_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(mergedUser), "", archiveViaRPC)
+					if err == nil {
+						archivedByRPC = archiveViaRPC
 					}
-				}
-				if lastUser != nil {
-					_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(*lastUser), "", false)
 					return err
 				}
 				last := trail[len(trail)-1]
-				_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", false)
+				_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", archiveViaRPC)
+				if err == nil {
+					archivedByRPC = archiveViaRPC
+				}
 				return err
 			}
 
@@ -572,25 +605,41 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		}
 
 		if importedHistory {
-			if importedEndsWithTool {
-				_, err := pt.session.AppendUserMessage(ctx, []map[string]any{
-					{"type": "text", "text": "Continue based on the tool result above."},
-				}, "", false)
-				return err
+			if importedAutoStarts {
+				// Amp automatically initiated the turn for the imported trailing user/tool_result message.
+				return nil
 			}
 			last := chatReq.Messages[len(chatReq.Messages)-1]
-			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", false)
+			if last.Role == "assistant" {
+				_, err := pt.session.AppendUserMessage(ctx, []map[string]any{
+					{"type": "text", "text": "Continue."},
+				}, "", archiveViaRPC)
+				if err == nil {
+					archivedByRPC = archiveViaRPC
+				}
+				return err
+			}
+			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", archiveViaRPC)
+			if err == nil {
+				archivedByRPC = archiveViaRPC
+			}
 			return err
 		}
 
 		if len(chatReq.Messages) == 1 {
-			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(chatReq.Messages[0]), "", false)
+			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(chatReq.Messages[0]), "", archiveViaRPC)
+			if err == nil {
+				archivedByRPC = archiveViaRPC
+			}
 			return err
 		}
 
 		// Fallback if POST /import failed on cold-start multi-turn request.
 		transcript := formatHistoryFallback(chatReq.Messages)
-		_, err := pt.session.AppendUserMessage(ctx, []map[string]any{{"type": "text", "text": transcript}}, "", false)
+		_, err := pt.session.AppendUserMessage(ctx, []map[string]any{{"type": "text", "text": transcript}}, "", archiveViaRPC)
+		if err == nil {
+			archivedByRPC = archiveViaRPC
+		}
 		return err
 	}()
 	// Emit synthetic X-Amp-* headers immediately (after any re-attach upgrade) so even failed executions record the thread link.
@@ -727,15 +776,41 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			pt.sessionKey = chatReq.SessionKey
 		}
 		pt.msgCount = len(updatedConv)
-		nextExactKey := conversationKey(chatReq.Model, chatReq.SystemPrompt, toolSig, updatedConv)
-		nextLooseKey := looseConversationKey(chatReq.Model, updatedConv)
+		pt.lastMsgHash = canonicalMessageHash(assistantMsg)
+		pt.ephemeral = ephemeral
 
 		if streamCtx.Err() != nil {
 			return
 		}
-		owned = false
-		pt.mu.Unlock()
-		e.transformer.pool.Put(nextExactKey, nextLooseKey, pt)
+		if ephemeral && turn.StopReason != "tool_calls" {
+			// Ephemeral turn finished: release and close WS without polluting main ThreadPool,
+			// and archive the thread if archiveAfterTurn was not already passed on client_append_user_msg.
+			sess := pt.session
+			pt.session = nil
+			owned = false
+			pt.mu.Unlock()
+			if sess != nil {
+				_ = sess.Close()
+			}
+			if !archivedByRPC {
+				archCtx, archCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
+				if aerr := client.ArchiveThread(archCtx, threadID); aerr != nil {
+					slog.Warn("amp archive ephemeral thread failed", "thread_id", threadID, "error", aerr)
+				}
+				archCancel()
+			}
+		} else if ephemeral {
+			// Ephemeral turn awaiting a read-only tool result: keep only under byToolID (isolated from main pool).
+			owned = false
+			pt.mu.Unlock()
+			e.transformer.pool.Put("ephemeral:"+threadID, "", pt)
+		} else {
+			nextExactKey := conversationKey(chatReq.Model, chatReq.SystemPrompt, toolSig, updatedConv)
+			nextLooseKey := looseConversationKey(chatReq.Model, updatedConv)
+			owned = false
+			pt.mu.Unlock()
+			e.transformer.pool.Put(nextExactKey, nextLooseKey, pt)
+		}
 
 		// Optional post-turn enrichment: threadDisplayCostInfo + context-analysis (short timeout, never fails the turn).
 		var (
@@ -745,7 +820,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			paidCreditsUsed bool
 			contextAnalysis *ContextAnalysis
 		)
-		if e.transformer.includeCostInfo || e.transformer.preventPaidCreditFallback {
+		if (e.transformer.includeCostInfo && !ephemeral) || e.transformer.preventPaidCreditFallback {
 			cachedCI, lastFetch := pt.getCachedCostInfo()
 			if shouldFetchCostInfo(time.Now(), lastFetch, turn.StopReason, e.transformer.preventPaidCreditFallback, e.transformer.pool) {
 				enrichCtx, enrichCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
@@ -771,7 +846,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				routingEntries, billingRoute, paidCreditsUsed = ParseCostInfoRouting(costInfo)
 			}
 		}
-		if e.transformer.includeContextAnalysis {
+		if e.transformer.includeContextAnalysis && !ephemeral {
 			enrichCtx, enrichCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
 			if ca, cerr := client.GetContextAnalysis(enrichCtx, threadID); cerr == nil && ca != nil {
 				contextAnalysis = ca

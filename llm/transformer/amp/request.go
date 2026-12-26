@@ -10,6 +10,8 @@
 //   且 agent-definition.tools 直接传工具名列表（不加 exclude），避免触发 Amp 的 tool_search/code_exec 包装器，
 //   同时允许调用方自定义名为 tool_search 的工具。
 //   POST /import 的 tool_use id 需满足 ^TU-[A-Za-z0-9]{22}$，这里做确定性归一化映射。
+//   连续 user 消息与紧随 tool_result 的 user 消息会合并为单条 Amp user 消息，
+//   防止 POST /import 尾部出现多余未回复 user 消息导致 Amp 自动触发错位推理。
 
 package amp
 
@@ -95,11 +97,26 @@ func buildAmpChatRequest(req *llm.Request, hostname, workspacePath, projectDispl
 		case "user":
 			txt, imgs := extractMessageTextAndImages(m)
 			if txt != "" || len(imgs) > 0 {
-				conv = append(conv, ampMessage{
-					Role:   "user",
-					Text:   txt,
-					Images: imgs,
-				})
+				// Merge consecutive user messages (e.g. client-injected <system-reminder> followed by
+				// the real user prompt) so cold-start POST /import never leaves an unanswered trailing
+				// user message that causes Amp to auto-start an off-topic turn.
+				if len(conv) > 0 && conv[len(conv)-1].Role == "user" {
+					prev := &conv[len(conv)-1]
+					if txt != "" {
+						if prev.Text != "" {
+							prev.Text += "\n\n" + txt
+						} else {
+							prev.Text = txt
+						}
+					}
+					prev.Images = append(prev.Images, imgs...)
+				} else {
+					conv = append(conv, ampMessage{
+						Role:   "user",
+						Text:   txt,
+						Images: imgs,
+					})
+				}
 			}
 		case "assistant":
 			am := ampMessage{
@@ -531,11 +548,24 @@ func buildImportMessages(msgs []ampMessage) ([]map[string]any, bool) {
 	for _, m := range msgs {
 		switch m.Role {
 		case "user":
-			flushToolResults()
+			content := make([]map[string]any, 0, len(pendingToolResults)+len(m.Images)+1)
+			if len(pendingToolResults) > 0 {
+				// Amp's user content schema (Dmr) natively permits [tool_result..., text, image...]
+				// in one user message; combining avoids consecutive role:"user" turns on /import.
+				content = append(content, pendingToolResults...)
+				pendingToolResults = nil
+			}
+			content = append(content, buildUserContentBlocks(m)...)
+			if len(out) > 0 && out[len(out)-1]["role"] == "user" {
+				if prevContent, ok := out[len(out)-1]["content"].([]map[string]any); ok {
+					out[len(out)-1]["content"] = append(prevContent, content...)
+					continue
+				}
+			}
 			out = append(out, map[string]any{
 				"role":      "user",
 				"messageId": NewMessageID(),
-				"content":   buildUserContentBlocks(m),
+				"content":   content,
 			})
 		case "assistant":
 			flushToolResults()
@@ -664,4 +694,99 @@ func computeToolSignature(tools []ToolDefinition) string {
 	b, _ := json.Marshal(tools)
 	sum := sha256.Sum256(append([]byte(strings.Join(names, ",")), b...))
 	return fmt.Sprintf("%x", sum[:12])
+}
+
+func mergeAmpUserMessages(msgs []ampMessage) (ampMessage, bool) {
+	var merged ampMessage
+	found := false
+	for _, m := range msgs {
+		if m.Role != "user" {
+			continue
+		}
+		if !found {
+			merged = ampMessage{Role: "user"}
+			found = true
+		}
+		if m.Text != "" {
+			if merged.Text != "" {
+				merged.Text += "\n\n" + m.Text
+			} else {
+				merged.Text = m.Text
+			}
+		}
+		merged.Images = append(merged.Images, m.Images...)
+	}
+	return merged, found
+}
+
+// isEphemeralAuxRequest identifies short-lived auxiliary or side-channel requests
+// (e.g. omp /btw side-channel queries, composer predictions, title/recap generators)
+// that must never hijack main pooled threads and should be archived once completed.
+func isEphemeralAuxRequest(req *ampChatRequest) bool {
+	if req == nil {
+		return false
+	}
+	lowerSys := strings.ToLower(req.SystemPrompt)
+	lastUserText := ""
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" {
+			lastUserText = req.Messages[i].Text
+			break
+		}
+	}
+	lowerUser := strings.ToLower(lastUserText)
+
+	// Side-channel /btw and composer-prediction requests are ephemeral even when carrying read-only tools or history.
+	if strings.Contains(lowerSys, "ephemeral side-channel turn") ||
+		strings.Contains(lowerUser, "ephemeral side-channel turn") ||
+		(strings.Contains(lowerUser, "<btw>") && strings.Contains(lowerUser, "</btw>")) ||
+		strings.Contains(lowerUser, "<composer-prediction>") ||
+		strings.Contains(lowerSys, "composer-prediction") {
+		return true
+	}
+
+	// Tool-less background utility prompts (title generation, topic classification, recap, next-prompt prediction).
+	if len(req.Tools) == 0 {
+		for _, marker := range []string{
+			"generate a short title",
+			"generate a concise title",
+			"generate a title",
+			"write a 5-10 word title",
+			"session title",
+			"thread title",
+			"conversation title",
+			"new conversation topic",
+			"isnewtopic",
+			"predict the next",
+			"prompt suggestion",
+			"conversation recap",
+		} {
+			if strings.Contains(lowerSys, marker) {
+				return true
+			}
+		}
+		if strings.Contains(lowerUser, "<title>") && strings.Contains(lowerUser, "</title>") {
+			return true
+		}
+		if len(req.Messages) == 1 && req.Messages[0].Role == "user" {
+			for _, marker := range []string{
+				"generate a short title",
+				"generate a concise title",
+				"session title",
+				"thread title",
+				"conversation title",
+				"conversation recap",
+			} {
+				if strings.Contains(lowerUser, marker) {
+					return true
+				}
+			}
+			if strings.Contains(lowerUser, "<chat>") && strings.Contains(lowerUser, "</chat>") &&
+				(strings.Contains(lowerSys, "title") || strings.Contains(lowerUser, "title") || strings.Contains(lowerSys, "summary")) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
