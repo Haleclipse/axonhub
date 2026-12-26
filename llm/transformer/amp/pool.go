@@ -8,6 +8,8 @@
 // 注意事项:
 //   池化优先复用存活的 WebSocket 会话；若底层 WS 意外断开，保留 threadID 供调用方按原 threadId 重连附着，
 //   仅在重连失败时回退到新建 threadActor + /import 导入历史。
+//   Tier 3/4 严格要求 toolSig 相等且增量仅包含未提交的尾部消息，防止 /btw、分支/压缩或不同工具集劫持主线程。
+//   ephemeral 辅助请求仅在自身工具循环内按 byToolID 临时复用，绝不进入主线程索引，空闲驱逐时自动归档。
 //   后台空闲清理 goroutine 必须带顶层 defer recover() 防止意外崩溃。
 
 package amp
@@ -46,6 +48,8 @@ type PooledThread struct {
 	exactKey       string
 	looseKey       string
 	msgCount       int
+	lastMsgHash    string
+	ephemeral      bool
 	pendingToolIDs map[string]struct{}
 	indexedTools   []string
 	lastUsed       time.Time
@@ -191,7 +195,7 @@ func (p *ThreadPool) Close() {
 	p.mu.Unlock()
 
 	for _, pt := range items {
-		pt.closeSession(false)
+		pt.closeSession(pt.ephemeral)
 	}
 }
 
@@ -228,13 +232,17 @@ func (p *ThreadPool) evictExpired(now time.Time) {
 	p.mu.Unlock()
 
 	for _, pt := range expired {
-		pt.closeSession(false)
+		pt.closeSession(pt.ephemeral)
 	}
 }
 
-// Checkout removes and returns a matching live PooledThread across all 4 lookup tiers.
+// Checkout removes and returns a matching live non-ephemeral PooledThread across all 4 lookup tiers.
 // Returned PooledThread is locked by the caller until Unlock().
 func (p *ThreadPool) Checkout(model, systemPrompt, toolSig, sessionKey string, conv []ampMessage) (*PooledThread, []ampMessage, bool) {
+	return p.checkout(model, systemPrompt, toolSig, sessionKey, conv, false)
+}
+
+func (p *ThreadPool) checkout(model, systemPrompt, toolSig, sessionKey string, conv []ampMessage, ephemeral bool) (*PooledThread, []ampMessage, bool) {
 	if p == nil || len(conv) <= 1 {
 		return nil, nil, false
 	}
@@ -246,6 +254,9 @@ func (p *ThreadPool) Checkout(model, systemPrompt, toolSig, sessionKey string, c
 	)
 
 	// Tier 1: Direct pending tool_call ID match (most reliable for agent tool loops).
+	// Require trail to contain only tool results (no trailing user interjection); if a user
+	// interjection follows tool results, skip reuse so cold-start /import delivers [tool_result..., user]
+	// atomically without dropping the user message or queuing a second turn.
 	lastAssistantIdx := -1
 	for i := len(conv) - 1; i >= 0; i-- {
 		if conv[i].Role == "assistant" {
@@ -254,55 +265,88 @@ func (p *ThreadPool) Checkout(model, systemPrompt, toolSig, sessionKey string, c
 		}
 	}
 	if lastAssistantIdx >= 0 && lastAssistantIdx < len(conv)-1 {
-		for i := lastAssistantIdx + 1; i < len(conv); i++ {
-			if conv[i].Role != "tool" || conv[i].ToolCallID == "" {
-				continue
-			}
-			if cand, ok := p.byToolID[conv[i].ToolCallID]; ok && cand.model == model {
-				p.unlinkLocked(cand)
-				pt = cand
-				trail = conv[lastAssistantIdx+1:]
-				break
+		candidateTrail := conv[lastAssistantIdx+1:]
+		if trailOnlyTools(candidateTrail) {
+			for _, tm := range candidateTrail {
+				if tm.ToolCallID == "" {
+					continue
+				}
+				if cand, ok := p.byToolID[tm.ToolCallID]; ok && cand.model == model && cand.ephemeral == ephemeral {
+					p.unlinkLocked(cand)
+					pt = cand
+					trail = candidateTrail
+					break
+				}
 			}
 		}
 	}
 
-	// Tier 2: Exact prefix match (model + system + toolSig + canonical messages).
-	if pt == nil {
+	// Ephemeral requests (e.g. /btw) may only resume their own pending tool-loop thread via Tier 1;
+	// they must never match main conversation threads via Tier 2/3/4.
+	if pt == nil && !ephemeral {
+		// Tier 2: Exact prefix match (model + system + toolSig + canonical messages).
 		for prefixLen := len(conv) - 1; prefixLen >= 1; prefixLen-- {
-			key := conversationKey(model, systemPrompt, toolSig, conv[:prefixLen])
-			if cand, ok := p.entries[key]; ok {
-				p.unlinkLocked(cand)
-				pt = cand
-				trail = conv[prefixLen:]
+			candidateTrail := conv[prefixLen:]
+			if !trailOnlyUsers(candidateTrail) && !trailOnlyTools(candidateTrail) {
 				break
 			}
+			key := conversationKey(model, systemPrompt, toolSig, conv[:prefixLen])
+			cand, ok := p.entries[key]
+			if !ok || cand.ephemeral {
+				continue
+			}
+			if len(cand.indexedTools) > 0 {
+				if !trailOnlyTools(candidateTrail) || !trailMatchesPendingTool(candidateTrail, cand.pendingToolIDs) {
+					continue
+				}
+			} else if !trailOnlyUsers(candidateTrail) {
+				continue
+			}
+			p.unlinkLocked(cand)
+			pt = cand
+			trail = candidateTrail
+			break
 		}
 	}
 
 	// Tier 3: System-tolerant conversation prefix match (handles dynamic timestamps/reminders in system prompt).
-	// Guard against tool-less auxiliary calls (e.g. composer prediction / recap) hijacking a tool-bearing thread.
-	if pt == nil {
+	// Require exact toolSig equality and a user-only trail so /btw (read-only tool subset) or stale
+	// prefixes can never hijack or desynchronize a main thread.
+	if pt == nil && !ephemeral {
 		for prefixLen := len(conv) - 1; prefixLen >= 2; prefixLen-- {
+			candidateTrail := conv[prefixLen:]
+			if !trailOnlyUsers(candidateTrail) {
+				break
+			}
 			lkey := looseConversationKey(model, conv[:prefixLen])
-			if cand, ok := p.byLoose[lkey]; ok && len(cand.indexedTools) == 0 && (cand.toolSig == "" || toolSig != "") {
+			if cand, ok := p.byLoose[lkey]; ok &&
+				!cand.ephemeral &&
+				len(cand.indexedTools) == 0 &&
+				cand.toolSig == toolSig {
 				p.unlinkLocked(cand)
 				pt = cand
-				trail = conv[prefixLen:]
+				trail = candidateTrail
 				break
 			}
 		}
 	}
 
 	// Tier 4: Explicit client session key (prompt_cache_key / session_id) for multi-turn continuations.
-	if pt == nil && sessionKey != "" {
-		if cand, ok := p.bySession[sessionIndexKey(model, sessionKey)]; ok && len(cand.indexedTools) == 0 && (cand.toolSig == "" || toolSig != "") {
-			p.unlinkLocked(cand)
-			pt = cand
-			if cand.msgCount > 0 && cand.msgCount < len(conv) {
-				trail = conv[cand.msgCount:]
-			} else {
-				trail = conv[len(conv)-1:]
+	// Require exact toolSig equality, strictly advancing user-only trail, and matching immediately
+	// preceding assistant message hash so compacted/branched/side-channel sessions cannot drift.
+	if pt == nil && !ephemeral && sessionKey != "" {
+		if cand, ok := p.bySession[sessionIndexKey(model, sessionKey)]; ok &&
+			!cand.ephemeral &&
+			len(cand.indexedTools) == 0 &&
+			cand.toolSig == toolSig &&
+			cand.msgCount > 0 &&
+			cand.msgCount < len(conv) {
+			candidateTrail := conv[cand.msgCount:]
+			if trailOnlyUsers(candidateTrail) &&
+				(cand.lastMsgHash == "" || canonicalMessageHash(conv[cand.msgCount-1]) == cand.lastMsgHash) {
+				p.unlinkLocked(cand)
+				pt = cand
+				trail = candidateTrail
 			}
 		}
 	}
@@ -342,12 +386,14 @@ func (p *ThreadPool) Put(exactKey, looseKey string, pt *PooledThread) {
 	pt.exactKey = exactKey
 	p.entries[exactKey] = pt
 
-	if looseKey != "" {
-		pt.looseKey = looseKey
-		p.byLoose[looseKey] = pt
-	}
-	if sk := sessionIndexKey(pt.model, pt.sessionKey); sk != "" {
-		p.bySession[sk] = pt
+	if !pt.ephemeral {
+		if looseKey != "" {
+			pt.looseKey = looseKey
+			p.byLoose[looseKey] = pt
+		}
+		if sk := sessionIndexKey(pt.model, pt.sessionKey); sk != "" {
+			p.bySession[sk] = pt
+		}
 	}
 	pt.indexedTools = pt.indexedTools[:0]
 	for tid := range pt.pendingToolIDs {
@@ -376,7 +422,7 @@ func (p *ThreadPool) Put(exactKey, looseKey string, pt *PooledThread) {
 	p.mu.Unlock()
 
 	for _, ev := range evicted {
-		ev.closeSession(false)
+		ev.closeSession(ev.ephemeral)
 	}
 }
 
@@ -417,6 +463,51 @@ func looseConversationKey(model string, msgs []ampMessage) string {
 	h.Write([]byte{0})
 	writeCanonicalMessages(h, msgs)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func canonicalMessageHash(m ampMessage) string {
+	h := sha256.New()
+	writeCanonicalMessages(h, []ampMessage{m})
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func trailOnlyUsers(trail []ampMessage) bool {
+	if len(trail) == 0 {
+		return false
+	}
+	for _, m := range trail {
+		if m.Role != "user" {
+			return false
+		}
+	}
+	return true
+}
+
+func trailOnlyTools(trail []ampMessage) bool {
+	if len(trail) == 0 {
+		return false
+	}
+	for _, m := range trail {
+		if m.Role != "tool" {
+			return false
+		}
+	}
+	return true
+}
+
+func trailMatchesPendingTool(trail []ampMessage, pending map[string]struct{}) bool {
+	if len(pending) == 0 {
+		return false
+	}
+	for _, m := range trail {
+		if m.Role != "tool" || m.ToolCallID == "" {
+			continue
+		}
+		if _, ok := pending[m.ToolCallID]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func writeCanonicalMessages(h interface{ Write([]byte) (int, error) }, msgs []ampMessage) {

@@ -1798,6 +1798,715 @@ func TestBuildUserContentBlocks_AmpImageSchema(t *testing.T) {
 	require.Equal(t, map[string]any{"type": "url", "url": "https://example.com/pic.png"}, img3["source"])
 }
 
+func TestBuildAmpChatRequest_MergesConsecutiveUsersAndImportMergesToolWithUser(t *testing.T) {
+	req := &llm.Request{
+		Model: "openai/gpt-6-luna",
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("first prompt")}},
+			{
+				Role: "assistant",
+				ToolCalls: []llm.ToolCall{{
+					ID:   "call_1",
+					Type: "function",
+					Function: llm.FunctionCall{
+						Name:      "bash",
+						Arguments: `{"cmd":"ls"}`,
+					},
+				}},
+			},
+			{Role: "tool", ToolCallID: lo.ToPtr("call_1"), Content: llm.MessageContent{Content: lo.ToPtr("file.go")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<system-reminder>runtime state</system-reminder>")}},
+			{
+				Role: "user",
+				Content: llm.MessageContent{MultipleContent: []llm.MessageContentPart{
+					{Type: "text", Text: lo.ToPtr("check file.go")},
+					{Type: "image_url", ImageURL: &llm.ImageURL{URL: "https://example.com/a.png"}},
+				}},
+			},
+		},
+	}
+
+	chatReq, err := buildAmpChatRequest(req, DefaultHostname, "/User/Runner/WorkSpace/2026-12-26", "2026-12-26")
+	require.NoError(t, err)
+	// Consecutive user messages must merge into one ampMessage preserving text and images.
+	require.Len(t, chatReq.Messages, 4) // user, assistant, tool, merged-user
+	require.Equal(t, "user", chatReq.Messages[3].Role)
+	require.Equal(t, "<system-reminder>runtime state</system-reminder>\n\ncheck file.go", chatReq.Messages[3].Text)
+	require.Len(t, chatReq.Messages[3].Images, 1)
+
+	// buildImportMessages must combine [tool_result, user] into ONE single role:"user" message (no consecutive user turns).
+	importMsgs, ok := buildImportMessages(chatReq.Messages)
+	require.True(t, ok)
+	require.Len(t, importMsgs, 3) // user, assistant, combined [tool_result + text + image] user
+	require.Equal(t, "user", importMsgs[2]["role"])
+	blocks := importMsgs[2]["content"].([]map[string]any)
+	require.Len(t, blocks, 3)
+	require.Equal(t, "tool_result", blocks[0]["type"])
+	require.Equal(t, "text", blocks[1]["type"])
+	require.Contains(t, blocks[1]["text"], "<system-reminder>runtime state</system-reminder>")
+	require.Contains(t, blocks[1]["text"], "check file.go")
+	require.Equal(t, "image", blocks[2]["type"])
+}
+
+func TestColdStartImport_ConsecutiveUsersEndsOnAssistantAndNoPhantomTurn(t *testing.T) {
+	const threadID = "T-01a2ad00-0000-7000-8000-000000000021"
+	var (
+		mu             sync.Mutex
+		importedMsgs   []map[string]any
+		appendedBlocks [][]map[string]any
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: threadID, WSToken: "ws_21"})
+		case r.URL.Path == "/actors/gateway/threadActor/request/import":
+			var body struct {
+				Thread struct {
+					Messages []map[string]any `json:"messages"`
+				} `json:"thread"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+			mu.Lock()
+			importedMsgs = body.Thread.Messages
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "importedMessages": len(body.Thread.Messages)})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string          `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+				if rpc.Method == "client_append_user_msg" {
+					var p struct {
+						Content []map[string]any `json:"content"`
+					}
+					_ = json.Unmarshal(rpc.Params, &p)
+					mu.Lock()
+					appendedBlocks = append(appendedBlocks, p.Content)
+					mu.Unlock()
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "message_added",
+						"params": map[string]any{
+							"message": map[string]any{
+								"role":      "assistant",
+								"messageId": "M-21",
+								"content":   []map[string]any{{"type": "text", "text": "Reviewed cleanly."}},
+								"state":     map[string]any{"type": "complete"},
+							},
+						},
+					}))
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	out, err := NewOutboundTransformerWithConfig(&Config{BaseURL: srv.URL, TokenProvider: tp})
+	require.NoError(t, err)
+
+	req, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model: "openai/gpt-6-luna",
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("initial question")}},
+			{Role: "assistant", Content: llm.MessageContent{Content: lo.ToPtr("initial answer")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<system-reminder>Eval runtime state</system-reminder>")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("now review the code")}},
+		},
+	})
+	require.NoError(t, err)
+
+	exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+	resp, err := exec.Do(context.Background(), req)
+	require.NoError(t, err)
+	require.Contains(t, string(resp.Body), "Reviewed cleanly.")
+
+	mu.Lock()
+	defer mu.Unlock()
+	// POST /import must receive ONLY [user, assistant] ending strictly on assistant so Amp does not auto-start.
+	require.Len(t, importedMsgs, 2)
+	require.Equal(t, "assistant", importedMsgs[1]["role"])
+	// Exactly one client_append_user_msg containing BOTH reminder and actual prompt.
+	require.Len(t, appendedBlocks, 1)
+	require.Len(t, appendedBlocks[0], 1)
+	require.Equal(t, "<system-reminder>Eval runtime state</system-reminder>\n\nnow review the code", appendedBlocks[0][0]["text"])
+}
+
+func TestColdStartImport_ToolResultAndUserAutoStartsWithoutSyntheticAppend(t *testing.T) {
+	cases := []struct {
+		name               string
+		messages           []llm.Message
+		expectTrailingType []string
+		expectReply        string
+	}{
+		{
+			name: "trailing tool_result auto-starts without synthetic Continue append",
+			messages: []llm.Message{
+				{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("run tool")}},
+				{
+					Role: "assistant",
+					ToolCalls: []llm.ToolCall{{
+						ID:       "call_auto_1",
+						Type:     "function",
+						Function: llm.FunctionCall{Name: "get_val", Arguments: `{}`},
+					}},
+				},
+				{Role: "tool", ToolCallID: lo.ToPtr("call_auto_1"), Content: llm.MessageContent{Content: lo.ToPtr("42")}},
+			},
+			expectTrailingType: []string{"tool_result"},
+			expectReply:        "Value is 42.",
+		},
+		{
+			name: "trailing tool_result plus user interjection merges atomically and auto-starts",
+			messages: []llm.Message{
+				{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("run tool")}},
+				{
+					Role: "assistant",
+					ToolCalls: []llm.ToolCall{{
+						ID:       "call_auto_2",
+						Type:     "function",
+						Function: llm.FunctionCall{Name: "get_val", Arguments: `{}`},
+					}},
+				},
+				{Role: "tool", ToolCallID: lo.ToPtr("call_auto_2"), Content: llm.MessageContent{Content: lo.ToPtr("42")}},
+				{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("reply only with OK42")}},
+			},
+			expectTrailingType: []string{"tool_result", "text"},
+			expectReply:        "OK42",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const threadID = "T-01a2ad00-0000-7000-8000-000000000022"
+			var (
+				mu           sync.Mutex
+				importedMsgs []map[string]any
+				appendCalls  atomic.Int32
+			)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api/thread-actors":
+					_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: threadID, WSToken: "ws_22"})
+				case r.URL.Path == "/actors/gateway/threadActor/request/import":
+					var body struct {
+						Thread struct {
+							Messages []map[string]any `json:"messages"`
+						} `json:"thread"`
+					}
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+					mu.Lock()
+					importedMsgs = body.Thread.Messages
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "importedMessages": len(body.Thread.Messages)})
+				case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+					conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+					if err != nil {
+						return
+					}
+					defer conn.CloseNow()
+					ctx := r.Context()
+					for {
+						_, data, err := conn.Read(ctx)
+						if err != nil {
+							return
+						}
+						var rpc struct {
+							ID     string `json:"id"`
+							Method string `json:"method"`
+						}
+						if json.Unmarshal(data, &rpc) != nil {
+							continue
+						}
+						if rpc.Method == "client_append_user_msg" {
+							appendCalls.Add(1)
+						}
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+						}))
+						if rpc.Method == "client_resume" {
+							// Simulate Amp auto-starting immediately during bootstrap/resume (must NOT be drained!).
+							_ = conn.Write(ctx, websocket.MessageText, mustJSON([]map[string]any{
+								{
+									"jsonrpc": "2.0", "method": "delta",
+									"params": map[string]any{
+										"messageId":  "M-auto",
+										"role":       "assistant",
+										"blockIndex": 0,
+										"blocks":     []map[string]any{{"type": "text", "text": tc.expectReply}},
+										"state":      "generating",
+									},
+								},
+								{
+									"jsonrpc": "2.0", "method": "message_added",
+									"params": map[string]any{
+										"message": map[string]any{
+											"role":      "assistant",
+											"messageId": "M-auto",
+											"content":   []map[string]any{{"type": "text", "text": tc.expectReply}},
+											"state":     map[string]any{"type": "complete"},
+										},
+									},
+								},
+							}))
+						}
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			tp, err := NewTokenProvider(TokenProviderParams{
+				BaseURL:     srv.URL,
+				Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+				StaticKey:   true,
+			})
+			require.NoError(t, err)
+			out, err := NewOutboundTransformerWithConfig(&Config{BaseURL: srv.URL, TokenProvider: tp})
+			require.NoError(t, err)
+
+			req, err := out.TransformRequest(context.Background(), &llm.Request{
+				Model:    "openai/gpt-6-luna",
+				Messages: tc.messages,
+				Tools: []llm.Tool{{
+					Type:     "function",
+					Function: llm.Function{Name: "get_val", Parameters: json.RawMessage(`{"type":"object"}`)},
+				}},
+			})
+			require.NoError(t, err)
+
+			exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+			resp, err := exec.Do(context.Background(), req)
+			require.NoError(t, err)
+			require.Contains(t, string(resp.Body), tc.expectReply)
+			require.Equal(t, int32(0), appendCalls.Load(), "must NOT send synthetic/duplicate client_append_user_msg when /import auto-starts")
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, importedMsgs, 3)
+			require.Equal(t, "user", importedMsgs[2]["role"])
+			rawContent, ok := importedMsgs[2]["content"].([]any)
+			require.True(t, ok)
+			require.Len(t, rawContent, len(tc.expectTrailingType))
+			for i, wantType := range tc.expectTrailingType {
+				blk := rawContent[i].(map[string]any)
+				require.Equal(t, wantType, blk["type"])
+			}
+		})
+	}
+}
+
+func TestThreadPool_StrictToolSigInterjectionAndSessionDriftGuards(t *testing.T) {
+	pool := NewThreadPool()
+	defer pool.Close()
+
+	fullTools := computeToolSignature([]ToolDefinition{
+		{Name: "bash", InputSchema: map[string]any{"type": "object"}},
+		{Name: "read", InputSchema: map[string]any{"type": "object"}},
+		{Name: "edit", InputSchema: map[string]any{"type": "object"}},
+	})
+	readOnlyTools := computeToolSignature([]ToolDefinition{
+		{Name: "read", InputSchema: map[string]any{"type": "object"}},
+	})
+
+	t.Run("read-only tool subset cannot hijack full-tool main thread via Tier 3 or Tier 4", func(t *testing.T) {
+		baseConv := []ampMessage{
+			{Role: "user", Text: "investigate hevc"},
+			{Role: "assistant", Text: "HEVC findings."},
+		}
+		pt := &PooledThread{
+			threadID:       "T-full-main",
+			model:          "openai/gpt-6.3-astra",
+			system:         "Main system v1",
+			toolSig:        fullTools,
+			sessionKey:     "sess-shared",
+			msgCount:       len(baseConv),
+			lastMsgHash:    canonicalMessageHash(baseConv[1]),
+			pendingToolIDs: map[string]struct{}{},
+		}
+		pool.Put(
+			conversationKey(pt.model, pt.system, pt.toolSig, baseConv),
+			looseConversationKey(pt.model, baseConv),
+			pt,
+		)
+
+		btwConv := append(append([]ampMessage{}, baseConv...), ampMessage{Role: "user", Text: "side question"})
+		got, _, ok := pool.Checkout(pt.model, "Main system v2", readOnlyTools, "sess-shared", btwConv)
+		require.False(t, ok, "different toolSig subset must not hijack main thread via Tier 3/4")
+		require.Nil(t, got)
+
+		// Tier 4 still succeeds for matching toolSig + matching preceding assistant even when earlier user reminder changed.
+		driftedReminderConv := []ampMessage{
+			{Role: "user", Text: "investigate hevc (reminder stripped)"},
+			{Role: "assistant", Text: "HEVC findings."},
+			{Role: "user", Text: "continue hevc"},
+		}
+		gotMain, trail, okMain := pool.Checkout(pt.model, "Main system v2", fullTools, "sess-shared", driftedReminderConv)
+		require.True(t, okMain, "Tier 4 must still reuse when toolSig, msgCount, and preceding assistant match")
+		require.Equal(t, "T-full-main", gotMain.threadID)
+		require.Len(t, trail, 1)
+		require.Equal(t, "continue hevc", trail[0].Text)
+		gotMain.mu.Unlock()
+	})
+
+	t.Run("Tier 4 refuses diverged or compacted history sharing sessionKey", func(t *testing.T) {
+		baseConv := []ampMessage{
+			{Role: "user", Text: "step 1"},
+			{Role: "assistant", Text: "answer 1"},
+			{Role: "user", Text: "step 2"},
+			{Role: "assistant", Text: "answer 2"},
+		}
+		pt := &PooledThread{
+			threadID:       "T-drift-check",
+			model:          "openai/gpt-6.3-astra",
+			system:         "sys",
+			toolSig:        fullTools,
+			sessionKey:     "sess-drift",
+			msgCount:       len(baseConv),
+			lastMsgHash:    canonicalMessageHash(baseConv[3]),
+			pendingToolIDs: map[string]struct{}{},
+		}
+		pool.Put(
+			conversationKey(pt.model, pt.system, pt.toolSig, baseConv),
+			looseConversationKey(pt.model, baseConv),
+			pt,
+		)
+
+		// Compacted/shorter history sharing sessionKey must NOT match.
+		shorter := []ampMessage{
+			{Role: "user", Text: "compacted summary"},
+			{Role: "assistant", Text: "ack"},
+			{Role: "user", Text: "next"},
+		}
+		got, _, ok := pool.Checkout(pt.model, "sys", fullTools, "sess-drift", shorter)
+		require.False(t, ok)
+		require.Nil(t, got)
+
+		// History with an intermediate assistant turn (pool thread is behind) must NOT match via Tier 2/3/4.
+		behind := append(append([]ampMessage{}, baseConv...),
+			ampMessage{Role: "user", Text: "step 3"},
+			ampMessage{Role: "assistant", Text: "answer 3 elsewhere"},
+			ampMessage{Role: "user", Text: "step 4"},
+		)
+		got, _, ok = pool.Checkout(pt.model, "sys", fullTools, "sess-drift", behind)
+		require.False(t, ok, "stale pooled thread missing intermediate assistant turn must not be reused")
+		require.Nil(t, got)
+
+		// Branched conversation with different preceding assistant message must NOT match Tier 4.
+		branched := []ampMessage{
+			{Role: "user", Text: "step 1"},
+			{Role: "assistant", Text: "answer 1"},
+			{Role: "user", Text: "step 2"},
+			{Role: "assistant", Text: "completely different branch reply"},
+			{Role: "user", Text: "step 3"},
+		}
+		got, _, ok = pool.Checkout(pt.model, "sys", fullTools, "sess-drift", branched)
+		require.False(t, ok, "branched conversation with mismatched preceding assistant must not match Tier 4")
+		require.Nil(t, got)
+	})
+
+	t.Run("Tier 1 and Tier 2 skip reuse when user interjection follows tool result", func(t *testing.T) {
+		toolConv := []ampMessage{
+			{Role: "user", Text: "run bash"},
+			{Role: "assistant", ToolCalls: []ampToolCall{{ID: "TU-interject000000000001", Name: "bash", Arguments: `{}`}}},
+		}
+		pt := &PooledThread{
+			threadID:       "T-tool-interject",
+			model:          "openai/gpt-6.3-astra",
+			system:         "sys",
+			toolSig:        fullTools,
+			sessionKey:     "sess-tool",
+			msgCount:       len(toolConv),
+			lastMsgHash:    canonicalMessageHash(toolConv[1]),
+			pendingToolIDs: map[string]struct{}{"TU-interject000000000001": {}},
+		}
+		pool.Put(
+			conversationKey(pt.model, pt.system, pt.toolSig, toolConv),
+			looseConversationKey(pt.model, toolConv),
+			pt,
+		)
+
+		withInterjection := append(append([]ampMessage{}, toolConv...),
+			ampMessage{Role: "tool", ToolCallID: "TU-interject000000000001", Text: "output"},
+			ampMessage{Role: "user", Text: "actually stop and check foo.go"},
+		)
+		got, _, ok := pool.Checkout(pt.model, "sys", fullTools, "sess-tool", withInterjection)
+		require.False(t, ok, "tool result followed by user interjection must not silently drop user message via Tier 1/2 reuse")
+		require.Nil(t, got)
+
+		// Pure tool result without user interjection still matches Tier 1 cleanly.
+		pureTool := append(append([]ampMessage{}, toolConv...),
+			ampMessage{Role: "tool", ToolCallID: "TU-interject000000000001", Text: "output"},
+		)
+		got, trail, ok := pool.Checkout(pt.model, "sys", fullTools, "sess-tool", pureTool)
+		require.True(t, ok)
+		require.Equal(t, "T-tool-interject", got.threadID)
+		require.Len(t, trail, 1)
+		require.Equal(t, "tool", trail[0].Role)
+		got.mu.Unlock()
+	})
+}
+
+func TestAmpOutbound_EphemeralBtwAndTitleAutoArchiveAndSkipMainPool(t *testing.T) {
+	var (
+		threadSeq        atomic.Int32
+		costInfoCalls    atomic.Int32
+		archivedThreads  []string
+		appendArchiveMap = map[string]bool{}
+		appendCounts     = map[string]int{}
+		mu               sync.Mutex
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			n := threadSeq.Add(1)
+			tid := "T-01a2ad00-0000-7000-8000-00000000003" + string(rune('0'+n))
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: tid, WSToken: "ws_ephem"})
+		case r.URL.Path == "/api/internal" && r.URL.RawQuery == "archiveThread":
+			var body struct {
+				Params struct {
+					Thread   string `json:"thread"`
+					Archived bool   `json:"archived"`
+				} `json:"params"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			require.True(t, body.Params.Archived)
+			mu.Lock()
+			archivedThreads = append(archivedThreads, body.Params.Thread)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
+		case r.URL.Path == "/api/internal" && r.URL.RawQuery == "threadDisplayCostInfo":
+			costInfoCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": ThreadDisplayCostInfo{
+					DisplayText: "ChatGPT was used for some inference.",
+				},
+			})
+		case r.URL.Path == "/actors/gateway/threadActor/request/import":
+			var body struct {
+				Thread struct {
+					Messages []map[string]any `json:"messages"`
+				} `json:"thread"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "importedMessages": len(body.Thread.Messages)})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			tid := r.URL.Query().Get("rvt-key")
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string          `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+				switch rpc.Method {
+				case "client_resume":
+					var p struct {
+						Version int `json:"version"`
+					}
+					_ = json.Unmarshal(rpc.Params, &p)
+					if p.Version > 0 {
+						// Imported trailing [tool_result, <btw>] auto-starts immediately.
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-btw-" + tid,
+									"content":   []map[string]any{{"type": "text", "text": "IDA DB answer"}},
+									"state":     map[string]any{"type": "complete"},
+								},
+							},
+						}))
+					}
+				case "client_append_user_msg":
+					var p struct {
+						ArchiveAfterTurn bool `json:"archiveAfterTurn"`
+					}
+					_ = json.Unmarshal(rpc.Params, &p)
+					mu.Lock()
+					appendCounts[tid]++
+					appendArchiveMap[tid] = p.ArchiveAfterTurn
+					mu.Unlock()
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "message_added",
+						"params": map[string]any{
+							"message": map[string]any{
+								"role":      "assistant",
+								"messageId": "M-msg-" + tid,
+								"content":   []map[string]any{{"type": "text", "text": "ok reply"}},
+								"state":     map[string]any{"type": "complete"},
+							},
+						},
+					}))
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	pool := NewThreadPool()
+	defer pool.Close()
+	out, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:                   srv.URL,
+		TokenProvider:             tp,
+		ThreadPool:                pool,
+		IncludeCostInfo:           true,
+		PreventPaidCreditFallback: false,
+	})
+	require.NoError(t, err)
+	exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+
+	// 1. Single-turn tool-less title generation -> archiveAfterTurn: true via RPC, no costInfo fetch, not pooled.
+	titleReq, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model: "openai/gpt-6-luna",
+		Messages: []llm.Message{
+			{Role: "system", Content: llm.MessageContent{Content: lo.ToPtr("Generate a concise title for this conversation.")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<chat>User: fix build</chat>")}},
+		},
+	})
+	require.NoError(t, err)
+	var titleHdr http.Header
+	titleReq.OnResponseHeaders = func(_ context.Context, h http.Header) { titleHdr = h.Clone() }
+	_, err = exec.Do(context.Background(), titleReq)
+	require.NoError(t, err)
+	titleTID := titleHdr.Get("X-Amp-Thread-Id")
+
+	mu.Lock()
+	require.True(t, appendArchiveMap[titleTID], "tool-less title request must set archiveAfterTurn: true")
+	require.Empty(t, archivedThreads, "RPC-archived request does not need a redundant archiveThread call")
+	mu.Unlock()
+	require.Equal(t, int32(0), costInfoCalls.Load(), "ephemeral request must skip threadDisplayCostInfo when fallback protection is off")
+
+	// 2. Establish a normal main thread in pool with full tools + PromptCacheKey.
+	fullTools := []llm.Tool{
+		{Type: "function", Function: llm.Function{Name: "bash", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		{Type: "function", Function: llm.Function{Name: "read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+	}
+	mainReq1, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:          "openai/gpt-6-luna",
+		PromptCacheKey: lo.ToPtr("omp-session-1"),
+		Tools:          fullTools,
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("check 4K bitrate")}},
+		},
+	})
+	require.NoError(t, err)
+	var mainHdr1 http.Header
+	mainReq1.OnResponseHeaders = func(_ context.Context, h http.Header) { mainHdr1 = h.Clone() }
+	_, err = exec.Do(context.Background(), mainReq1)
+	require.NoError(t, err)
+	mainTID := mainHdr1.Get("X-Amp-Thread-Id")
+	require.Equal(t, int32(1), costInfoCalls.Load(), "normal main thread still fetches cost info")
+
+	// 3. /btw side-channel request with read-only tool + same PromptCacheKey + trailing tool_result + <btw>:
+	// must NOT hijack main thread, must auto-start from /import without append_user_msg, and must archive itself.
+	btwReq, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:          "openai/gpt-6-luna",
+		PromptCacheKey: lo.ToPtr("omp-session-1"),
+		Tools:          []llm.Tool{{Type: "function", Function: llm.Function{Name: "read", Parameters: json.RawMessage(`{"type":"object"}`)}}},
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("check 4K bitrate")}},
+			{
+				Role: "assistant",
+				ToolCalls: []llm.ToolCall{{
+					ID:       "call_x",
+					Type:     "function",
+					Function: llm.FunctionCall{Name: "read", Arguments: `{}`},
+				}},
+			},
+			{Role: "tool", ToolCallID: lo.ToPtr("call_x"), Content: llm.MessageContent{Content: lo.ToPtr("done")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<system-reminder>Ephemeral side-channel turn.</system-reminder>")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("<btw>Is IDA DB corrupted?</btw>")}},
+		},
+	})
+	require.NoError(t, err)
+	var btwHdr http.Header
+	btwReq.OnResponseHeaders = func(_ context.Context, h http.Header) { btwHdr = h.Clone() }
+	btwResp, err := exec.Do(context.Background(), btwReq)
+	require.NoError(t, err)
+	require.Contains(t, string(btwResp.Body), "IDA DB answer")
+	btwTID := btwHdr.Get("X-Amp-Thread-Id")
+	require.NotEqual(t, mainTID, btwTID, "/btw must never hijack main thread")
+
+	mu.Lock()
+	require.Equal(t, 0, appendCounts[btwTID], "/btw imported auto-start must not send duplicate append_user_msg")
+	require.Contains(t, archivedThreads, btwTID, "/btw thread must be archived on completion")
+	mu.Unlock()
+	require.Equal(t, int32(1), costInfoCalls.Load(), "/btw must skip threadDisplayCostInfo when fallback protection is off")
+
+	// 4. Subsequent real follow-up on main session still reuses the untouched main thread!
+	mainReq2, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:          "openai/gpt-6-luna",
+		PromptCacheKey: lo.ToPtr("omp-session-1"),
+		Tools:          fullTools,
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("check 4K bitrate")}},
+			{Role: "assistant", Content: llm.MessageContent{Content: lo.ToPtr("ok reply")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("now check audio sync")}},
+		},
+	})
+	require.NoError(t, err)
+	var mainHdr2 http.Header
+	mainReq2.OnResponseHeaders = func(_ context.Context, h http.Header) { mainHdr2 = h.Clone() }
+	_, err = exec.Do(context.Background(), mainReq2)
+	require.NoError(t, err)
+	require.Equal(t, "reused", mainHdr2.Get("X-Amp-Session-Mode"))
+	require.Equal(t, mainTID, mainHdr2.Get("X-Amp-Thread-Id"))
+}
+
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
