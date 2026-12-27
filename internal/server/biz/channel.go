@@ -1419,6 +1419,9 @@ func (svc *ChannelService) UpdateChannel(ctx context.Context, id int, input *ent
 	// next request. Calling Forget on every update (including unrelated
 	// settings) would orphan in-flight slots and let the next batch of
 	// requests transiently exceed MaxConcurrent.
+	if updated.Type == channel.TypeAmp {
+		ClearAmpRuntimePause(updated.ID)
+	}
 	svc.reloadChannelsAfterCommit(ctx)
 
 	return updated, nil
@@ -1437,7 +1440,7 @@ func isZenmuxChannelType(channelType channel.Type) bool {
 func (svc *ChannelService) UpdateChannelStatus(ctx context.Context, id int, status channel.Status) (*ent.Channel, error) {
 	// A manual status change takes the channel out of the auto-disable lifecycle,
 	// so the auto-enable schedule no longer applies to it.
-	channel, err := svc.entFromContext(ctx).Channel.UpdateOneID(id).
+	updatedCh, err := svc.entFromContext(ctx).Channel.UpdateOneID(id).
 		SetStatus(status).
 		ClearAutoDisabledAt().
 		ClearAutoDisableExpiresAt().
@@ -1446,9 +1449,12 @@ func (svc *ChannelService) UpdateChannelStatus(ctx context.Context, id int, stat
 		return nil, fmt.Errorf("failed to update channel status: %w", err)
 	}
 
+	if updatedCh.Type == channel.TypeAmp && status == channel.StatusEnabled {
+		ClearAmpRuntimePause(updatedCh.ID)
+	}
 	svc.reloadChannelsAfterCommit(ctx)
 
-	return channel, nil
+	return updatedCh, nil
 }
 
 // For test, disable async reload.

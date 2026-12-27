@@ -66,3 +66,35 @@ func TestAmpPauseRespectsProtectionSwitch(t *testing.T) {
 	require.True(t, IsAmpChannelPaused(chOn, time.Now()))
 	require.False(t, IsAmpChannelPaused(chOn, time.Now().Add(15*time.Minute)))
 }
+
+func TestAmpProviderRuntimePauseIsScopedAndUnconditional(t *testing.T) {
+	const channelID = 987655
+	defer ClearAmpRuntimePause(channelID)
+
+	now := time.Now()
+	// Protection switch OFF — hard subscription quota exhaustion must STILL pause matching provider family.
+	ch := &ent.Channel{
+		ID:       channelID,
+		Type:     channel.TypeAmp,
+		Settings: &objects.ChannelSettings{Amp: &objects.ChannelAmpSettings{PreventPaidCreditFallback: lo.ToPtr(false)}},
+	}
+
+	SetAmpProviderRuntimePause(channelID, "openai", now.Add(30*time.Minute), amp.PauseReasonSubscriptionQuota)
+
+	require.True(t, IsAmpChannelPausedForModel(ch, "openai/gpt-6.3-astra", now))
+	require.True(t, IsAmpChannelPausedForModel(ch, "gpt-6-luna", now))
+	require.Equal(t, amp.PauseReasonSubscriptionQuota, AmpChannelPauseReason(ch, "openai/gpt-6.3-astra", now))
+
+	// Unrelated subscription family (Claude/Anthropic) must remain available.
+	require.False(t, IsAmpChannelPausedForModel(ch, "anthropic/claude-opus-5-6", now))
+	require.False(t, IsAmpChannelPausedForModel(ch, "openai/gpt-6.3-astra", now.Add(31*time.Minute)))
+
+	// Global insufficient_credits pause applies to all models regardless of switch.
+	SetAmpRuntimePause(channelID, now.Add(20*time.Minute), amp.PauseReasonInsufficientCredits)
+	require.True(t, IsAmpChannelPausedForModel(ch, "anthropic/claude-opus-5-6", now))
+	require.True(t, IsAmpChannelPaused(ch, now))
+
+	ClearAmpRuntimePause(channelID)
+	require.False(t, IsAmpChannelPausedForModel(ch, "openai/gpt-6.3-astra", now))
+	require.False(t, IsAmpChannelPausedForModel(ch, "anthropic/claude-opus-5-6", now))
+}

@@ -68,7 +68,9 @@ type Config struct {
 	IncludeCostInfo           bool
 	IncludeContextAnalysis    bool
 	IsPaused                  func() bool
+	IsModelPaused             func(model string) (bool, string)
 	OnPaidCreditFallback      func(ctx context.Context, ev PaidCreditFallbackEvent)
+	OnSubscriptionError       func(ctx context.Context, ev SubscriptionErrorEvent)
 }
 
 // OutboundTransformer implements transformer.Outbound and pipeline.ChannelCustomizedExecutor for Amp.
@@ -84,7 +86,9 @@ type OutboundTransformer struct {
 	includeCostInfo           bool
 	includeContextAnalysis    bool
 	isPaused                  func() bool
+	isModelPaused             func(model string) (bool, string)
 	onPaidCreditFallback      func(ctx context.Context, ev PaidCreditFallbackEvent)
+	onSubscriptionError       func(ctx context.Context, ev SubscriptionErrorEvent)
 }
 
 var (
@@ -133,7 +137,9 @@ func NewOutboundTransformerWithConfig(cfg *Config) (*OutboundTransformer, error)
 		includeCostInfo:           cfg.IncludeCostInfo,
 		includeContextAnalysis:    cfg.IncludeContextAnalysis,
 		isPaused:                  cfg.IsPaused,
+		isModelPaused:             cfg.IsModelPaused,
 		onPaidCreditFallback:      cfg.OnPaidCreditFallback,
+		onSubscriptionError:       cfg.OnSubscriptionError,
 	}, nil
 }
 
@@ -258,14 +264,47 @@ type ampExecutor struct {
 	base        pipeline.Executor
 }
 
-func (e *ampExecutor) pausedError() *llm.ResponseError {
-	return &llm.ResponseError{
-		StatusCode: http.StatusServiceUnavailable,
-		Detail: llm.ErrorDetail{
-			Message: "Amp channel is temporarily paused by paid-credit fallback protection",
-			Type:    "channel_paused",
-			Code:    PauseReasonPaidCreditFallback,
-		},
+func (e *ampExecutor) pausedError(reason string) *llm.ResponseError {
+	switch reason {
+	case PauseReasonSubscriptionQuota:
+		return &llm.ResponseError{
+			StatusCode: http.StatusTooManyRequests,
+			Detail: llm.ErrorDetail{
+				Message: "Amp channel is temporarily paused because the linked subscription reached its usage limit",
+				Type:    "rate_limit_error",
+				Code:    PauseReasonSubscriptionQuota,
+			},
+		}
+	case PauseReasonInsufficientCredits:
+		return &llm.ResponseError{
+			StatusCode: http.StatusPaymentRequired,
+			Detail: llm.ErrorDetail{
+				Message: "Amp channel is temporarily paused due to insufficient credits",
+				Type:    "insufficient_quota",
+				Code:    PauseReasonInsufficientCredits,
+			},
+		}
+	case PauseReasonProviderAuth:
+		return &llm.ResponseError{
+			StatusCode: http.StatusUnauthorized,
+			Detail: llm.ErrorDetail{
+				Message: "Amp channel is temporarily paused due to upstream provider authentication failure",
+				Type:    "authentication_error",
+				Code:    PauseReasonProviderAuth,
+			},
+		}
+	default:
+		if reason == "" {
+			reason = PauseReasonPaidCreditFallback
+		}
+		return &llm.ResponseError{
+			StatusCode: http.StatusServiceUnavailable,
+			Detail: llm.ErrorDetail{
+				Message: "Amp channel is temporarily paused by paid-credit fallback protection",
+				Type:    "channel_paused",
+				Code:    reason,
+			},
+		}
 	}
 }
 
@@ -324,15 +363,19 @@ func (e *ampExecutor) Do(ctx context.Context, req *httpclient.Request) (*httpcli
 }
 
 func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (streams.Stream[*httpclient.StreamEvent], error) {
-	if e.transformer.isPaused != nil && e.transformer.isPaused() {
-		return nil, e.pausedError()
-	}
 	if req == nil || len(req.Body) == 0 {
 		return nil, errors.New("amp request body is empty")
 	}
 	var chatReq ampChatRequest
 	if err := json.Unmarshal(req.Body, &chatReq); err != nil {
 		return nil, fmt.Errorf("decode amp request: %w", err)
+	}
+	if e.transformer.isModelPaused != nil {
+		if paused, reason := e.transformer.isModelPaused(chatReq.Model); paused {
+			return nil, e.pausedError(reason)
+		}
+	} else if e.transformer.isPaused != nil && e.transformer.isPaused() {
+		return nil, e.pausedError(PauseReasonPaidCreditFallback)
 	}
 
 	// Build a client using the executor's proxy-aware httpClient when available.
@@ -738,7 +781,39 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			return
 		}
 		if err != nil {
-			send(makeAmpStreamEvent(ampEventError, ampErrorPayload{Message: err.Error()}))
+			errPayload := ampErrorPayload{Message: err.Error()}
+			var actorErr *ActorError
+			if errors.As(err, &actorErr) {
+				errPayload.Code = actorErr.Code
+				errPayload.StatusCode = actorErr.StatusCode
+				errPayload.ErrorType = actorErr.ErrorType
+				providerFamily := actorErr.ProviderFamily
+				if providerFamily == "" && (actorErr.PauseReason == PauseReasonSubscriptionQuota || actorErr.PauseReason == PauseReasonProviderAuth) {
+					providerFamily = ModelProviderFamily(chatReq.Model)
+				}
+				if actorErr.PauseReason != "" && e.transformer.onSubscriptionError != nil {
+					e.transformer.onSubscriptionError(context.WithoutCancel(ctx), SubscriptionErrorEvent{
+						ThreadID:       threadID,
+						Model:          chatReq.Model,
+						ProviderFamily: providerFamily,
+						Code:           actorErr.Code,
+						Message:        actorErr.Message,
+						StatusCode:     actorErr.StatusCode,
+						PauseReason:    actorErr.PauseReason,
+						RetryAfter:     actorErr.RetryAfter,
+					})
+				}
+			}
+			send(makeAmpStreamEvent(ampEventError, errPayload))
+			// Delete brand-new thread that failed immediately before producing any reply so failed
+			// upstream calls do not leave orphaned Error threads cluttering Amp Web UI.
+			if !reused && threadID != "" {
+				delCtx, delCancel := context.WithTimeout(context.WithoutCancel(ctx), enrichmentTimeout)
+				if derr := client.DeleteThread(delCtx, threadID); derr != nil {
+					slog.Warn("amp delete failed new thread error", "thread_id", threadID, "error", derr)
+				}
+				delCancel()
+			}
 			return
 		}
 

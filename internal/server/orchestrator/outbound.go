@@ -13,6 +13,7 @@ import (
 
 	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/ent"
+	"github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/ent/requestexecution"
 	"github.com/looplj/axonhub/internal/log"
 	"github.com/looplj/axonhub/internal/objects"
@@ -24,6 +25,7 @@ import (
 	"github.com/looplj/axonhub/llm/pipeline"
 	"github.com/looplj/axonhub/llm/streams"
 	"github.com/looplj/axonhub/llm/transformer"
+	"github.com/looplj/axonhub/llm/transformer/amp"
 	"github.com/looplj/axonhub/llm/transformer/shared"
 )
 
@@ -1088,6 +1090,38 @@ func (p *PersistentOutboundTransformer) CanRetry(err error) bool {
 		)
 
 		return false
+	}
+
+	// Amp terminal provider/subscription errors (e.g. MODEL_PROVIDER_ERROR /
+	// subscription_sharing_usage_limit_exceeded) or an Amp channel that just entered
+	// runtime pause must never burn same-channel retries and spawn duplicate Error threads.
+	if p.state.CurrentCandidate.Channel != nil &&
+		p.state.CurrentCandidate.Channel.Channel != nil &&
+		p.state.CurrentCandidate.Channel.Type == channel.TypeAmp {
+		var respErr *llm.ResponseError
+		if errors.As(err, &respErr) && amp.IsNonRetryableCode(respErr.Detail.Code) {
+			log.Debug(context.Background(), "amp terminal provider/subscription error, skipping same-channel retry",
+				log.Int("channel_id", p.state.CurrentCandidate.Channel.ID),
+				log.String("code", respErr.Detail.Code),
+				log.Int("status_code", respErr.StatusCode),
+			)
+
+			return false
+		}
+		currentModel := ""
+		if p.state.CurrentModelIndex >= 0 && p.state.CurrentModelIndex < len(p.state.CurrentCandidate.Models) {
+			currentModel = p.state.CurrentCandidate.Models[p.state.CurrentModelIndex].ActualModel
+		} else if p.state.LlmRequest != nil {
+			currentModel = p.state.LlmRequest.Model
+		}
+		if biz.IsAmpChannelPausedForModel(p.state.CurrentCandidate.Channel.Channel, currentModel, time.Now()) {
+			log.Debug(context.Background(), "amp channel paused for model, skipping same-channel retry",
+				log.Int("channel_id", p.state.CurrentCandidate.Channel.ID),
+				log.String("model", currentModel),
+			)
+
+			return false
+		}
 	}
 
 	// if there are more models available in the current candidate, try the next model.
