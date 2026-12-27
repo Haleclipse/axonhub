@@ -12,7 +12,9 @@
 // 注意事项:
 //   Amp 凭证支持 OAuth JSON、Amp CLI secrets.json、静态 sgamp_* API Key 与原始 WorkOS refresh_token，
 //   刷新旋转后的新令牌通过 svc.onTokenRefreshed(c) 原子落库。
-//   订阅回落保护默认关闭（用户显式开启开关时才在消耗 Amp Paid Credits 后进入冷却暂停）。
+//   订阅回落保护默认关闭（用户显式开启开关时才在消耗 Amp Paid Credits 后进入冷却暂停）；
+//   但上游明确返回订阅配额耗尽（如 subscription_sharing_usage_limit_exceeded）或额度不足时，
+//   无论是否开启回落保护都会立即按提供商族（或全渠道）冷却暂停，防止重试风暴与 Error 线程堆积。
 
 package biz
 
@@ -36,10 +38,17 @@ import (
 	"github.com/looplj/axonhub/llm/transformer/amp"
 )
 
+type ampProviderPause struct {
+	until  time.Time
+	reason string
+}
+
 type ampChannelRuntime struct {
-	pool        *amp.ThreadPool
-	pausedUntil time.Time
-	pauseReason string
+	pool                *amp.ThreadPool
+	fallbackPausedUntil time.Time
+	globalPausedUntil   time.Time
+	globalPauseReason   string
+	providerPauses      map[string]ampProviderPause
 }
 
 var (
@@ -51,9 +60,13 @@ func getOrCreateAmpRuntime(channelID int) *ampChannelRuntime {
 	rt, ok := ampRuntimes[channelID]
 	if !ok {
 		rt = &ampChannelRuntime{
-			pool: amp.NewThreadPool(),
+			pool:           amp.NewThreadPool(),
+			providerPauses: make(map[string]ampProviderPause),
 		}
 		ampRuntimes[channelID] = rt
+	}
+	if rt.providerPauses == nil {
+		rt.providerPauses = make(map[string]ampProviderPause)
 	}
 	return rt
 }
@@ -84,41 +97,100 @@ func normalizeAmpSettings(settings *objects.ChannelSettings) {
 	}
 }
 
-// IsAmpChannelPaused reports whether an Amp channel is currently paused by paid-credit fallback protection.
-func IsAmpChannelPaused(ch *ent.Channel, now time.Time) bool {
+// AmpChannelPauseReason returns the active pause reason for an Amp channel (and optional model),
+// or "" when the channel is eligible to serve model at now.
+// Paid-credit fallback pauses respect PreventPaidCreditFallback; hard subscription quota,
+// insufficient-credits, and provider auth pauses apply unconditionally to prevent retry storms.
+func AmpChannelPauseReason(ch *ent.Channel, model string, now time.Time) string {
 	if ch == nil {
-		return false
-	}
-	if ch.Settings == nil || ch.Settings.Amp == nil || !lo.FromPtr(ch.Settings.Amp.PreventPaidCreditFallback) {
-		return false
+		return ""
 	}
 	ampRuntimeMu.Lock()
 	defer ampRuntimeMu.Unlock()
 	rt, ok := ampRuntimes[ch.ID]
 	if !ok {
-		return false
+		return ""
 	}
-	return !rt.pausedUntil.IsZero() && rt.pausedUntil.After(now)
+	if !rt.globalPausedUntil.IsZero() && rt.globalPausedUntil.After(now) {
+		if rt.globalPauseReason != "" {
+			return rt.globalPauseReason
+		}
+		return amp.PauseReasonInsufficientCredits
+	}
+	if family := amp.ModelProviderFamily(model); family != "" && len(rt.providerPauses) > 0 {
+		if pp, exists := rt.providerPauses[family]; exists && !pp.until.IsZero() && pp.until.After(now) {
+			if pp.reason != "" {
+				return pp.reason
+			}
+			return amp.PauseReasonSubscriptionQuota
+		}
+	}
+	if ch.Settings != nil && ch.Settings.Amp != nil && lo.FromPtr(ch.Settings.Amp.PreventPaidCreditFallback) {
+		if !rt.fallbackPausedUntil.IsZero() && rt.fallbackPausedUntil.After(now) {
+			return amp.PauseReasonPaidCreditFallback
+		}
+	}
+	return ""
+}
+
+// IsAmpChannelPausedForModel reports whether an Amp channel is currently paused for the given model.
+func IsAmpChannelPausedForModel(ch *ent.Channel, model string, now time.Time) bool {
+	return AmpChannelPauseReason(ch, model, now) != ""
+}
+
+// IsAmpChannelPaused reports whether an Amp channel is currently paused at the channel level.
+func IsAmpChannelPaused(ch *ent.Channel, now time.Time) bool {
+	return IsAmpChannelPausedForModel(ch, "", now)
 }
 
 // SetAmpRuntimePause pauses an Amp channel until until with the given reason.
+// PauseReasonPaidCreditFallback is enforced only when PreventPaidCreditFallback is enabled;
+// all other reasons (e.g. insufficient_credits) pause the channel unconditionally.
 func SetAmpRuntimePause(channelID int, until time.Time, reason string) {
 	ampRuntimeMu.Lock()
 	defer ampRuntimeMu.Unlock()
 	rt := getOrCreateAmpRuntime(channelID)
-	if until.After(rt.pausedUntil) {
-		rt.pausedUntil = until
-		rt.pauseReason = reason
+	if reason == amp.PauseReasonPaidCreditFallback {
+		if until.After(rt.fallbackPausedUntil) {
+			rt.fallbackPausedUntil = until
+		}
+		return
+	}
+	if until.After(rt.globalPausedUntil) {
+		rt.globalPausedUntil = until
+		rt.globalPauseReason = reason
 	}
 }
 
-// ClearAmpRuntimePause clears any runtime pause for channelID.
+// SetAmpProviderRuntimePause pauses a specific subscription provider family (e.g. "openai", "anthropic")
+// on channelID until until. When providerFamily is empty, it pauses the whole channel unconditionally.
+func SetAmpProviderRuntimePause(channelID int, providerFamily string, until time.Time, reason string) {
+	family := amp.ModelProviderFamily(providerFamily)
+	if family == "" {
+		SetAmpRuntimePause(channelID, until, reason)
+		return
+	}
+	ampRuntimeMu.Lock()
+	defer ampRuntimeMu.Unlock()
+	rt := getOrCreateAmpRuntime(channelID)
+	cur := rt.providerPauses[family]
+	if until.After(cur.until) {
+		rt.providerPauses[family] = ampProviderPause{
+			until:  until,
+			reason: reason,
+		}
+	}
+}
+
+// ClearAmpRuntimePause clears all runtime pauses (global, fallback, and per-provider) for channelID.
 func ClearAmpRuntimePause(channelID int) {
 	ampRuntimeMu.Lock()
 	defer ampRuntimeMu.Unlock()
 	if rt, ok := ampRuntimes[channelID]; ok {
-		rt.pausedUntil = time.Time{}
-		rt.pauseReason = ""
+		rt.fallbackPausedUntil = time.Time{}
+		rt.globalPausedUntil = time.Time{}
+		rt.globalPauseReason = ""
+		clear(rt.providerPauses)
 	}
 }
 
@@ -237,6 +309,13 @@ func (svc *ChannelService) buildAmpOutbound(c *ent.Channel, ch *Channel, baseURL
 			}
 			return IsAmpChannelPaused(c, time.Now())
 		},
+		IsModelPaused: func(model string) (bool, string) {
+			if channelID <= 0 {
+				return false, ""
+			}
+			reason := AmpChannelPauseReason(c, model, time.Now())
+			return reason != "", reason
+		},
 		OnPaidCreditFallback: func(ctx context.Context, ev amp.PaidCreditFallbackEvent) {
 			if channelID <= 0 || !preventFallback {
 				return
@@ -249,6 +328,30 @@ func (svc *ChannelService) buildAmpOutbound(c *ent.Channel, ch *Channel, baseURL
 				log.String("model", ev.Model),
 				log.String("billing_route", ev.BillingRoute),
 				log.Int("cooldown_minutes", cooldownMinutes),
+			)
+		},
+		OnSubscriptionError: func(ctx context.Context, ev amp.SubscriptionErrorEvent) {
+			if channelID <= 0 || ev.PauseReason == "" {
+				return
+			}
+			now := time.Now()
+			until := ev.RetryAfter
+			if until.IsZero() || !until.After(now) {
+				mins := max(cooldownMinutes, amp.DefaultSubscriptionQuotaCooldownMinutes)
+				if ev.PauseReason == amp.PauseReasonProviderAuth {
+					mins = amp.DefaultProviderAuthCooldownMinutes
+				}
+				until = now.Add(time.Duration(mins) * time.Minute)
+			}
+			SetAmpProviderRuntimePause(channelID, ev.ProviderFamily, until, ev.PauseReason)
+			log.Warn(ctx, "Amp channel paused due to upstream subscription/provider error",
+				log.Int("channel_id", channelID),
+				log.String("thread_id", ev.ThreadID),
+				log.String("model", ev.Model),
+				log.String("provider_family", ev.ProviderFamily),
+				log.String("code", ev.Code),
+				log.String("pause_reason", ev.PauseReason),
+				log.Time("paused_until", until),
 			)
 		},
 	})

@@ -182,17 +182,19 @@ type AgentStateEvent struct {
 	AgentMode string `json:"agentMode,omitempty"`
 }
 
-// ErrorSetEvent models Amp's real "error_set" notification.
+// ErrorSetEvent models Amp's real "error_set" notification (OAr / AAr schema).
 type ErrorSetEvent struct {
 	Type  string `json:"type"`
 	Seq   int    `json:"seq"`
 	Error struct {
-		Message          string `json:"message"`
-		Code             string `json:"code,omitempty"`
-		RetryAt          int64  `json:"retryAt,omitempty"`
-		Attempt          int    `json:"attempt,omitempty"`
-		ModelProvider    string `json:"modelProvider,omitempty"`
-		UpstreamProvider string `json:"upstreamProvider,omitempty"`
+		Message          string                 `json:"message"`
+		Code             string                 `json:"code,omitempty"`
+		Source           string                 `json:"source,omitempty"`
+		RetryAt          json.RawMessage        `json:"retryAt,omitempty"`
+		Attempt          int                    `json:"attempt,omitempty"`
+		Details          *ErrorDetails          `json:"details,omitempty"`
+		ModelProvider    *ErrorModelProvider    `json:"modelProvider,omitempty"`
+		UpstreamProvider *ErrorUpstreamProvider `json:"upstreamProvider,omitempty"`
 	} `json:"error"`
 }
 
@@ -1291,12 +1293,19 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 			case "error_set":
 				var es ErrorSetEvent
 				if err := json.Unmarshal(ev.Raw, &es); err == nil {
-					if es.Error.RetryAt > 0 {
-						// Actor is auto-retrying; keep waiting unless fatal.
+					if strings.EqualFold(es.Error.Source, "title-generation") {
+						// Background title-generation failure does not fail the main turn.
 						continue
 					}
-					if es.Error.Message != "" {
-						return nil, fmt.Errorf("amp actor error [%s] (provider=%s/%s): %s", es.Error.Code, es.Error.ModelProvider, es.Error.UpstreamProvider, es.Error.Message)
+					now := time.Now()
+					ae := classifyErrorSet(&es, now)
+					retryAt := parseFlexibleTimestamp(es.Error.RetryAt, now)
+					if !retryAt.IsZero() && retryAt.After(now) && retryAt.Sub(now) <= maxTransientAutoRetryWait && !ae.NonRetryable {
+						// Actor is auto-retrying a transient error shortly; keep waiting.
+						continue
+					}
+					if ae.Message != "" {
+						return nil, ae
 					}
 				}
 				return nil, fmt.Errorf("amp actor error: %s", string(ev.Raw))
@@ -1304,7 +1313,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 			case "error":
 				var se SimpleErrorEvent
 				if err := json.Unmarshal(ev.Raw, &se); err == nil && se.Message != "" {
-					return nil, fmt.Errorf("amp server error [%s]: %s", se.Code, se.Message)
+					return nil, classifySimpleError(&se)
 				}
 				return nil, fmt.Errorf("amp server error: %s", string(ev.Raw))
 

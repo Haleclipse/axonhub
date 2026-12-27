@@ -74,6 +74,65 @@ func TestWithAmpPauseSelector(t *testing.T) {
 	require.Same(t, otherCandidate, got[1])
 }
 
+func TestWithAmpPauseSelector_ProviderFamilyIsolationAndCanRetryStop(t *testing.T) {
+	const ampChID = 887767
+	defer biz.ClearAmpRuntimePause(ampChID)
+	biz.SetAmpProviderRuntimePause(ampChID, "openai", time.Now().Add(30*time.Minute), amp.PauseReasonSubscriptionQuota)
+
+	ampEntCh := &ent.Channel{
+		ID:       ampChID,
+		Type:     channel.TypeAmp,
+		Settings: &objects.ChannelSettings{Amp: &objects.ChannelAmpSettings{PreventPaidCreditFallback: lo.ToPtr(false)}},
+	}
+	ampOpenAICand := &ChannelModelsCandidate{
+		Channel: &biz.Channel{Channel: ampEntCh},
+		Models:  []biz.ChannelModelEntry{{ActualModel: "openai/gpt-6.3-astra"}},
+	}
+	ampClaudeCand := &ChannelModelsCandidate{
+		Channel: &biz.Channel{Channel: ampEntCh},
+		Models:  []biz.ChannelModelEntry{{ActualModel: "anthropic/claude-opus-5-6"}},
+	}
+	backupCand := &ChannelModelsCandidate{
+		Channel: &biz.Channel{Channel: &ent.Channel{ID: 456, Type: channel.TypeOpenai}},
+	}
+
+	// OpenAI request skips paused Amp OpenAI family and falls through to backup channel.
+	selOpenAI := WithAmpPauseSelector(stubAmpSelector{candidates: []*ChannelModelsCandidate{ampOpenAICand, backupCand}})
+	gotOpenAI, err := selOpenAI.Select(context.Background(), &llm.Request{Model: "openai/gpt-6.3-astra"})
+	require.NoError(t, err)
+	require.Len(t, gotOpenAI, 1)
+	require.Same(t, backupCand, gotOpenAI[0])
+
+	// Anthropic/Claude request on the exact same Amp channel is NOT blocked.
+	selClaude := WithAmpPauseSelector(stubAmpSelector{candidates: []*ChannelModelsCandidate{ampClaudeCand, backupCand}})
+	gotClaude, err := selClaude.Select(context.Background(), &llm.Request{Model: "anthropic/claude-opus-5-6"})
+	require.NoError(t, err)
+	require.Len(t, gotClaude, 2)
+	require.Same(t, ampClaudeCand, gotClaude[0])
+
+	// PersistentOutboundTransformer.CanRetry must NOT retry Amp on MODEL_PROVIDER_ERROR (even with 502) or 429 quota error.
+	outbound := &PersistentOutboundTransformer{
+		state: &PersistenceState{
+			CurrentCandidate: &ChannelModelsCandidate{
+				Channel: &biz.Channel{Channel: &ent.Channel{ID: 887768, Type: channel.TypeAmp}},
+				Models: []biz.ChannelModelEntry{
+					{ActualModel: "openai/gpt-6.3-astra"},
+					{ActualModel: "openai/gpt-6-luna"},
+				},
+			},
+			CurrentModelIndex: 0,
+		},
+	}
+	require.False(t, outbound.CanRetry(&llm.ResponseError{
+		StatusCode: http.StatusBadGateway,
+		Detail:     llm.ErrorDetail{Code: "MODEL_PROVIDER_ERROR", Message: "upstream 502"},
+	}), "Amp MODEL_PROVIDER_ERROR must stop same-channel retries even when status is 502")
+	require.False(t, outbound.CanRetry(&llm.ResponseError{
+		StatusCode: http.StatusTooManyRequests,
+		Detail:     llm.ErrorDetail{Code: "subscription_sharing_usage_limit_exceeded", Message: "limit reached"},
+	}), "Amp subscription quota error must stop same-channel retries")
+}
+
 func TestAmpOutbound_HeaderIsolationAndCustomToolPreservation(t *testing.T) {
 	ctx := context.Background()
 	tp, err := amp.NewTokenProvider(amp.TokenProviderParams{

@@ -183,11 +183,19 @@ func aggregateEventsWithMeta(defaultModel string, events []*httpclient.StreamEve
 			if json.Unmarshal(ev.Data, &e) == nil && e.Message != "" {
 				msg = e.Message
 			}
+			statusCode := e.StatusCode
+			if statusCode == 0 {
+				statusCode = 502
+			}
+			errType := e.ErrorType
+			if errType == "" {
+				errType = "upstream_error"
+			}
 			streamErr = &llm.ResponseError{
-				StatusCode: 502,
+				StatusCode: statusCode,
 				Detail: llm.ErrorDetail{
 					Message: msg,
-					Type:    "upstream_error",
+					Type:    errType,
 					Code:    e.Code,
 				},
 			}

@@ -77,8 +77,10 @@ type ampEnrichmentPayload struct {
 }
 
 type ampErrorPayload struct {
-	Message string `json:"message"`
-	Code    string `json:"code,omitempty"`
+	Message    string `json:"message"`
+	Code       string `json:"code,omitempty"`
+	StatusCode int    `json:"status_code,omitempty"`
+	ErrorType  string `json:"error_type,omitempty"`
 }
 
 func makeAmpStreamEvent(evType string, payload any) *httpclient.StreamEvent {
@@ -355,11 +357,19 @@ func (s *ampEventStream) handleEvent(ev *httpclient.StreamEvent) error {
 		if json.Unmarshal(ev.Data, &e) == nil && e.Message != "" {
 			msg = e.Message
 		}
+		statusCode := e.StatusCode
+		if statusCode == 0 {
+			statusCode = 502
+		}
+		errType := e.ErrorType
+		if errType == "" {
+			errType = "upstream_error"
+		}
 		return &llm.ResponseError{
-			StatusCode: 502,
+			StatusCode: statusCode,
 			Detail: llm.ErrorDetail{
 				Message: msg,
-				Type:    "upstream_error",
+				Type:    errType,
 				Code:    e.Code,
 			},
 		}

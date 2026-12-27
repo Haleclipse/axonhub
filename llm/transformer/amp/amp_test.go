@@ -2867,6 +2867,265 @@ func TestThreadPool_EvictPendingToolThreadCancelsBeforeClose(t *testing.T) {
 	mu.Unlock()
 }
 
+func TestAmpOutbound_SubscriptionLimitErrorMapsTo429TriggersPauseAndDeletesNewThread(t *testing.T) {
+	const threadID = "T-01a2ad00-0000-7000-8000-000000000060"
+	retryUntil := time.Now().Add(45 * time.Minute).UTC().Truncate(time.Second)
+
+	var (
+		createCalls atomic.Int32
+		deleteCalls atomic.Int32
+		mu          sync.Mutex
+		deletedTIDs []string
+		pausedUntil time.Time
+		pauseReason string
+		pausedFam   string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			createCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: threadID, WSToken: "ws_60"})
+		case r.URL.Path == "/api/internal" && r.URL.RawQuery == "deleteThread":
+			var body struct {
+				Params struct {
+					Thread string `json:"thread"`
+				} `json:"params"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			deleteCalls.Add(1)
+			mu.Lock()
+			deletedTIDs = append(deletedTIDs, body.Params.Thread)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string `json:"id"`
+					Method string `json:"method"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+				if rpc.Method == "client_append_user_msg" {
+					// Emit real Amp wire error_set with object modelProvider ($se) & upstreamProvider (GOt).
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "error_set",
+						"params": map[string]any{
+							"seq": 3,
+							"error": map[string]any{
+								"code":    "MODEL_PROVIDER_ERROR",
+								"message": "subscription_sharing_usage_limit_exceeded: The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key.",
+								"modelProvider": map[string]any{
+									"kind":           "model-provider",
+									"connectionID":   "conn_chatgpt_1",
+									"connectionType": "chatgpt",
+									"modelID":        "openai/gpt-6.3-astra",
+									"reasonCode":     "quota-exhausted",
+									"retryAfter":     retryUntil.UnixMilli(),
+								},
+								"upstreamProvider": map[string]any{
+									"kind":        "upstream-model-provider",
+									"provider":    "openai",
+									"displayName": "OpenAI",
+								},
+							},
+						},
+					}))
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+
+	out, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:       srv.URL,
+		TokenProvider: tp,
+		IsModelPaused: func(model string) (bool, string) {
+			mu.Lock()
+			defer mu.Unlock()
+			if pausedFam != "" && ModelProviderFamily(model) == pausedFam && time.Now().Before(pausedUntil) {
+				return true, pauseReason
+			}
+			return false, ""
+		},
+		OnSubscriptionError: func(_ context.Context, ev SubscriptionErrorEvent) {
+			mu.Lock()
+			pausedFam = ev.ProviderFamily
+			pauseReason = ev.PauseReason
+			pausedUntil = ev.RetryAfter
+			mu.Unlock()
+		},
+	})
+	require.NoError(t, err)
+	exec := out.CustomizeExecutor(httpclient.NewHttpClient())
+
+	req1, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:    "openai/gpt-6.3-astra",
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hi")}}},
+	})
+	require.NoError(t, err)
+
+	_, err = exec.Do(context.Background(), req1)
+	require.Error(t, err)
+
+	var respErr *llm.ResponseError
+	require.ErrorAs(t, err, &respErr)
+	require.Equal(t, http.StatusTooManyRequests, respErr.StatusCode, "subscription limit error must map to 429, not retryable 502")
+	require.Equal(t, "rate_limit_error", respErr.Detail.Type)
+	require.Equal(t, "subscription_sharing_usage_limit_exceeded", respErr.Detail.Code)
+	require.Contains(t, respErr.Detail.Message, "subscription_sharing_usage_limit_exceeded")
+
+	// Failed brand-new thread must be cleaned up immediately so no orphaned Error thread remains.
+	require.Equal(t, int32(1), deleteCalls.Load())
+	mu.Lock()
+	require.Equal(t, []string{threadID}, deletedTIDs)
+	require.Equal(t, "openai", pausedFam)
+	require.Equal(t, PauseReasonSubscriptionQuota, pauseReason)
+	require.WithinDuration(t, retryUntil, pausedUntil, time.Second)
+	mu.Unlock()
+
+	// Subsequent request on openai/* must be rejected locally BEFORE creating another thread on Amp.
+	req2, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:    "openai/gpt-6-luna",
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("retry")}}},
+	})
+	require.NoError(t, err)
+	_, err = exec.Do(context.Background(), req2)
+	require.Error(t, err)
+	var respErr2 *llm.ResponseError
+	require.ErrorAs(t, err, &respErr2)
+	require.Equal(t, http.StatusTooManyRequests, respErr2.StatusCode)
+	require.Equal(t, PauseReasonSubscriptionQuota, respErr2.Detail.Code)
+	require.Equal(t, int32(1), createCalls.Load(), "paused provider family must not create any new Amp thread")
+}
+
+func TestClassifyAmpErrorSet_ObjectSchemasAndTitleSourceIgnored(t *testing.T) {
+	now := time.Now()
+
+	t.Run("subscription-no-usage details pauses whole channel as 429", func(t *testing.T) {
+		raw := []byte(`{"type":"error_set","seq":2,"error":{"code":"USAGE_ERROR","message":"Workspace usage limit reached","details":{"kind":"subscription-no-usage","plan":"megawatt","workspaceCapped":true}}}`)
+		var es ErrorSetEvent
+		require.NoError(t, json.Unmarshal(raw, &es))
+		ae := classifyErrorSet(&es, now)
+		require.Equal(t, http.StatusTooManyRequests, ae.StatusCode)
+		require.Equal(t, PauseReasonSubscriptionQuota, ae.PauseReason)
+		require.Empty(t, ae.ProviderFamily)
+		require.True(t, ae.NonRetryable)
+	})
+
+	t.Run("generic fatal MODEL_PROVIDER_ERROR marks non-retryable without unmarshal failure", func(t *testing.T) {
+		raw := []byte(`{"type":"error_set","seq":2,"error":{"code":"MODEL_PROVIDER_ERROR","message":"Upstream returned 502 Bad Gateway","modelProvider":{"kind":"model-provider","connectionID":"c1","connectionType":"claude"},"upstreamProvider":{"kind":"upstream-model-provider","provider":"anthropic","displayName":"Anthropic"}}}`)
+		var es ErrorSetEvent
+		require.NoError(t, json.Unmarshal(raw, &es))
+		ae := classifyErrorSet(&es, now)
+		require.Equal(t, "MODEL_PROVIDER_ERROR", ae.Code)
+		require.Equal(t, "anthropic", ae.ProviderFamily)
+		require.True(t, ae.NonRetryable)
+		require.True(t, IsNonRetryableCode(ae.Code))
+	})
+
+	t.Run("title-generation source error_set does not fail main WaitTurn", func(t *testing.T) {
+		const threadID = "T-01a2ad00-0000-7000-8000-000000000061"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/api/thread-actors":
+				_ = json.NewEncoder(w).Encode(ThreadActorCredentials{ThreadID: threadID, WSToken: "ws_61"})
+			case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+				conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				ctx := r.Context()
+				for {
+					_, data, err := conn.Read(ctx)
+					if err != nil {
+						return
+					}
+					var rpc struct {
+						ID     string `json:"id"`
+						Method string `json:"method"`
+					}
+					if json.Unmarshal(data, &rpc) != nil {
+						continue
+					}
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+					}))
+					if rpc.Method == "client_append_user_msg" {
+						// Background title-generation error arrives first and must be ignored.
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "error_set",
+							"params": map[string]any{
+								"seq": 1,
+								"error": map[string]any{
+									"code":    "MODEL_PROVIDER_ERROR",
+									"source":  "title-generation",
+									"message": "title generation failed",
+								},
+							},
+						}))
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-61",
+									"content":   []map[string]any{{"type": "text", "text": "main turn succeeded"}},
+									"state":     map[string]any{"type": "complete"},
+								},
+							},
+						}))
+					}
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		tp, err := NewTokenProvider(TokenProviderParams{
+			BaseURL:     srv.URL,
+			Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+			StaticKey:   true,
+		})
+		require.NoError(t, err)
+		out, err := NewOutboundTransformerWithConfig(&Config{BaseURL: srv.URL, TokenProvider: tp})
+		require.NoError(t, err)
+		req, err := out.TransformRequest(context.Background(), &llm.Request{
+			Model:    "openai/gpt-6-luna",
+			Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hi")}}},
+		})
+		require.NoError(t, err)
+		resp, err := out.CustomizeExecutor(httpclient.NewHttpClient()).Do(context.Background(), req)
+		require.NoError(t, err)
+		require.Contains(t, string(resp.Body), "main turn succeeded")
+	})
+}
+
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
