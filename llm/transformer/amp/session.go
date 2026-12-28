@@ -17,12 +17,14 @@
 package amp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -45,12 +47,42 @@ var (
 	wsReauthBaseIntervalNs atomic.Int64
 	wsReauthJitterNs       atomic.Int64
 	wsReauthRetryDelayNs   atomic.Int64
+
+	// Mid-turn reconnect backoff parameters (mirrors Amp CLI scheduleReconnect: 1.5x exponential + 0.8..1.2 jitter, max 5 attempts).
+	wsReconnectMaxAttempts atomic.Int32
+	wsReconnectBaseDelayNs atomic.Int64
+	wsReconnectMaxDelayNs  atomic.Int64
 )
 
 func init() {
 	wsReauthBaseIntervalNs.Store(int64(255 * time.Second))
 	wsReauthJitterNs.Store(int64(15 * time.Second))
 	wsReauthRetryDelayNs.Store(int64(15 * time.Second))
+
+	wsReconnectMaxAttempts.Store(5)
+	wsReconnectBaseDelayNs.Store(int64(400 * time.Millisecond))
+	wsReconnectMaxDelayNs.Store(int64(5 * time.Second))
+}
+
+func nextWSReconnectDelay(attempt int) time.Duration {
+	base := float64(wsReconnectBaseDelayNs.Load())
+	if base <= 0 {
+		return 0
+	}
+	maxDelay := float64(wsReconnectMaxDelayNs.Load())
+	if maxDelay <= 0 {
+		maxDelay = base
+	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := math.Min(base*math.Pow(1.5, float64(attempt-1)), maxDelay)
+	// Apply 0.8..1.2 jitter matching Amp CLI getReconnectDelayMs.
+	jitterFactor := 1.0
+	if n, err := rand.Int(rand.Reader, big.NewInt(401)); err == nil {
+		jitterFactor = 0.8 + float64(n.Int64())/1000.0
+	}
+	return time.Duration(delay * jitterFactor)
 }
 
 // NewMessageID generates an Amp protocol message ID matching ^M-[0-9A-Za-z]{22}$.
@@ -244,8 +276,11 @@ type ThreadSession struct {
 	eventsCh  chan ServerEvent
 	closedCh  chan struct{}
 	closeOnce sync.Once
-	closeErr  error
+	closeErrMu sync.Mutex
+	closeErr   error
 
+	resumeVersion            atomic.Int64
+	actorStopping            atomic.Bool
 	supportsArchiveAfterTurn atomic.Bool
 }
 
@@ -317,12 +352,79 @@ func (s *ThreadSession) Creds() *ThreadActorCredentials { return s.creds }
 func (s *ThreadSession) Events() <-chan ServerEvent     { return s.eventsCh }
 func (s *ThreadSession) Done() <-chan struct{}          { return s.closedCh }
 
+func (s *ThreadSession) ResumeVersion() int {
+	if s == nil {
+		return 0
+	}
+	return int(s.resumeVersion.Load())
+}
+
+func (s *ThreadSession) SetResumeVersion(v int) {
+	if s == nil || v < 0 {
+		return
+	}
+	s.resumeVersion.Store(int64(v))
+}
+
+// AdvanceResumeSeq advances the session resume cursor monotonically (mirrors Amp CLI mEe.advanceFromSeq).
+func (s *ThreadSession) AdvanceResumeSeq(seq int) {
+	if s == nil || seq < 1 {
+		return
+	}
+	target := int64(seq)
+	for {
+		cur := s.resumeVersion.Load()
+		if target <= cur {
+			return
+		}
+		if s.resumeVersion.CompareAndSwap(cur, target) {
+			return
+		}
+	}
+}
+
+func (s *ThreadSession) ActorStopping() bool {
+	if s == nil {
+		return false
+	}
+	return s.actorStopping.Load()
+}
+
+func (s *ThreadSession) setCloseErr(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	s.closeErrMu.Lock()
+	if s.closeErr == nil {
+		s.closeErr = err
+	}
+	s.closeErrMu.Unlock()
+}
+
+func (s *ThreadSession) CloseErr() error {
+	if s == nil {
+		return nil
+	}
+	s.closeErrMu.Lock()
+	defer s.closeErrMu.Unlock()
+	return s.closeErr
+}
+
 func (s *ThreadSession) Close() error {
+	if s == nil {
+		return nil
+	}
 	var err error
 	s.closeOnce.Do(func() {
-		s.cancel()
-		err = s.conn.Close(websocket.StatusNormalClosure, "client disconnect")
-		close(s.closedCh)
+		if s.cancel != nil {
+			s.cancel()
+		}
+		if s.conn != nil {
+			err = s.conn.Close(websocket.StatusNormalClosure, "client disconnect")
+		}
+		if s.closedCh != nil {
+			close(s.closedCh)
+		}
 	})
 	return err
 }
@@ -448,7 +550,7 @@ func (s *ThreadSession) readLoop() {
 	for {
 		_, data, err := s.conn.Read(s.ctx)
 		if err != nil {
-			s.closeErr = err
+			s.setCloseErr(err)
 			return
 		}
 		text := strings.TrimSpace(string(data))
@@ -598,13 +700,28 @@ func (s *ThreadSession) Request(ctx context.Context, method string, params any) 
 		s.pendingMu.Unlock()
 		return nil, ctx.Err()
 	case <-s.closedCh:
-		return nil, fmt.Errorf("ws closed while awaiting %s: %v", method, s.closeErr)
+		if cerr := s.CloseErr(); cerr != nil {
+			return nil, fmt.Errorf("ws closed while awaiting %s: %w", method, cerr)
+		}
+		return nil, fmt.Errorf("ws closed while awaiting %s", method)
 	case resp, ok := <-ch:
 		if !ok {
+			if cerr := s.CloseErr(); cerr != nil {
+				return nil, fmt.Errorf("ws closed before response to %s: %w", method, cerr)
+			}
 			return nil, fmt.Errorf("ws closed before response to %s", method)
 		}
 		if resp.Error != nil {
-			return nil, fmt.Errorf("amp rpc %s error (%d): %s", method, resp.Error.Code, resp.Error.Message)
+			rpcErr := &RPCError{
+				Method:  method,
+				Code:    resp.Error.Code,
+				Message: resp.Error.Message,
+				Data:    resp.Error.Data,
+			}
+			if rpcErr.IsActorStopping() {
+				s.actorStopping.Store(true)
+			}
+			return nil, rpcErr
 		}
 		return resp.Result, nil
 	}
@@ -758,6 +875,20 @@ func (s *ThreadSession) Reauthorize(ctx context.Context, wsToken string) error {
 	return err
 }
 
+// extractEventSeq extracts the top-level seq integer from a server event frame if present.
+func extractEventSeq(raw json.RawMessage) int {
+	if len(raw) == 0 || !bytes.Contains(raw, []byte(`"seq"`)) {
+		return 0
+	}
+	var p struct {
+		Seq int `json:"seq"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return 0
+	}
+	return p.Seq
+}
+
 // DrainStaleEvents consumes any buffered server events sitting in eventsCh prior to dispatching a
 // new turn. Don't submit results for a lease revoked while the thread was pooled.
 func (s *ThreadSession) DrainStaleEvents(ctx context.Context, ackToolIDs map[string]struct{}) error {
@@ -769,6 +900,16 @@ func (s *ThreadSession) DrainStaleEvents(ctx context.Context, ackToolIDs map[str
 		case ev, ok := <-s.eventsCh:
 			if !ok {
 				return nil
+			}
+			if seq := extractEventSeq(ev.Raw); seq >= 1 {
+				s.AdvanceResumeSeq(seq)
+			}
+			if ev.Type == "error" {
+				var se SimpleErrorEvent
+				if json.Unmarshal(ev.Raw, &se) == nil && strings.EqualFold(strings.TrimSpace(se.Code), "ACTOR_STOPPING") {
+					s.actorStopping.Store(true)
+					continue
+				}
 			}
 			if len(ackToolIDs) == 0 {
 				continue
@@ -797,11 +938,24 @@ func (s *ThreadSession) DrainStaleEvents(ctx context.Context, ackToolIDs map[str
 	}
 }
 
-// Resume invokes client_resume to subscribe to live thread events.
+// Resume invokes client_resume to subscribe to live thread events and advances the local resume cursor.
 func (s *ThreadSession) Resume(ctx context.Context, version int) (json.RawMessage, error) {
-	return s.Request(ctx, "client_resume", map[string]any{
+	if cur := s.ResumeVersion(); version < cur {
+		version = cur
+	}
+	s.SetResumeVersion(version)
+	res, err := s.Request(ctx, "client_resume", map[string]any{
 		"version": version,
 	})
+	if err == nil && len(res) > 0 {
+		var meta struct {
+			ReplayThroughSeq int `json:"replayThroughSeq"`
+		}
+		if json.Unmarshal(res, &meta) == nil && meta.ReplayThroughSeq > 0 {
+			s.AdvanceResumeSeq(meta.ReplayThroughSeq)
+		}
+	}
+	return res, err
 }
 
 // UpdateThreadSettings invokes client_update_thread_settings.
@@ -817,7 +971,15 @@ func (s *ThreadSession) UpdateThreadSettings(ctx context.Context, settings map[s
 
 // AppendUserMessage invokes client_append_user_msg to kick off an inference turn.
 func (s *ThreadSession) AppendUserMessage(ctx context.Context, content []map[string]any, agentMode string, archiveAfterTurn bool) (string, error) {
-	msgID := NewMessageID()
+	return s.AppendUserMessageWithID(ctx, NewMessageID(), content, agentMode, archiveAfterTurn)
+}
+
+// AppendUserMessageWithID invokes client_append_user_msg using a caller-supplied messageId so
+// reconnect replays after actor.stopped / ACTOR_STOPPING remain idempotent.
+func (s *ThreadSession) AppendUserMessageWithID(ctx context.Context, msgID string, content []map[string]any, agentMode string, archiveAfterTurn bool) (string, error) {
+	if strings.TrimSpace(msgID) == "" {
+		msgID = NewMessageID()
+	}
 	params := map[string]any{
 		"content":   content,
 		"messageId": msgID,
@@ -883,6 +1045,9 @@ type StreamCallbacks struct {
 	// IgnoreToolIDs lists tool_call IDs whose results were just submitted in this turn so any
 	// stale replayed tool_lease or assistant message for those IDs after reconnect is ignored.
 	IgnoreToolIDs map[string]struct{}
+	// IgnoreMessageIDs lists prior-turn assistant message IDs that must never be bound as the
+	// current turn if replayed during a mid-turn client_resume.
+	IgnoreMessageIDs map[string]struct{}
 }
 
 // ToolCallResult captures one finalized assistant tool call from a turn.
@@ -904,92 +1069,175 @@ type TurnResult struct {
 	Leases     []ToolLeaseEvent
 }
 
+type turnBlockState struct {
+	typ       string
+	text      string
+	thinking  string
+	signature string
+	toolID    string
+	toolName  string
+}
+
+// turnAccumulator holds streaming & tool assembly state for one turn across WebSocket reconnects.
+type turnAccumulator struct {
+	blocks           map[int]*turnBlockState
+	tools            turnTools
+	res              TurnResult
+	gotFinalMsg      bool
+	gotToolUse       bool
+	emittedText      string
+	emittedThinking  string
+	emittedSignature string
+	ignored          map[string]struct{}
+	ignoredMessages  map[string]struct{}
+}
+
+func newTurnAccumulator(cb *StreamCallbacks) *turnAccumulator {
+	acc := &turnAccumulator{
+		blocks: make(map[int]*turnBlockState),
+	}
+	if cb != nil {
+		acc.ignored = cb.IgnoreToolIDs
+		acc.ignoredMessages = cb.IgnoreMessageIDs
+	}
+	return acc
+}
+
+// prepareForReconnect clears uncommitted preview/tool state before resuming on a new actor
+// WebSocket so both replayed persisted messages and freshly restarted attempts work cleanly
+// without duplicating already-emitted text or thinking deltas.
+func (acc *turnAccumulator) prepareForReconnect() {
+	if acc == nil || acc.gotFinalMsg {
+		return
+	}
+	if acc.emittedText == "" {
+		acc.blocks = make(map[int]*turnBlockState)
+		acc.tools = turnTools{}
+		acc.res.MessageID = ""
+		acc.res.Text = ""
+		acc.res.Thinking = ""
+		acc.res.ToolCalls = nil
+		acc.res.Leases = nil
+		acc.res.StopReason = ""
+		acc.gotToolUse = false
+	}
+}
+
+func (acc *turnAccumulator) isIgnoredMessage(id string) bool {
+	if id == "" || len(acc.ignoredMessages) == 0 {
+		return false
+	}
+	_, skip := acc.ignoredMessages[id]
+	return skip
+}
+
 // WaitTurn consumes threadActor events until a single turn finishes (idle / tool_lease / error / cancel).
 func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*TurnResult, error) {
-	type blockState struct {
-		typ       string
-		text      string
-		thinking  string
-		signature string
-		toolID    string
-		toolName  string
+	return s.waitTurnWithAccumulator(ctx, cb, newTurnAccumulator(cb))
+}
+
+func (s *ThreadSession) waitTurnWithAccumulator(ctx context.Context, cb *StreamCallbacks, acc *turnAccumulator) (*TurnResult, error) {
+	if acc == nil {
+		acc = newTurnAccumulator(cb)
 	}
-
-	blocks := make(map[int]*blockState)
-	var tools turnTools
-
-	var res TurnResult
-	var gotFinalMsg, gotToolUse, sentText, sentThinking bool
 	var wait turnWait
 	defer wait.stop()
-	var ignored map[string]struct{}
-	if cb != nil {
-		ignored = cb.IgnoreToolIDs
+
+	emitText := func(delta string) {
+		if delta == "" {
+			return
+		}
+		acc.emittedText += delta
+		if cb != nil && cb.OnTextDelta != nil {
+			cb.OnTextDelta(delta)
+		}
+	}
+	emitThinking := func(delta string) {
+		if delta == "" {
+			return
+		}
+		acc.emittedThinking += delta
+		if cb != nil && cb.OnThinkingDelta != nil {
+			cb.OnThinkingDelta(delta)
+		}
+	}
+	emitSignature := func(sig string) {
+		if sig == "" || sig == acc.emittedSignature {
+			return
+		}
+		acc.emittedSignature = sig
+		if cb != nil && cb.OnSignature != nil {
+			cb.OnSignature(sig)
+		}
 	}
 
 	// A lease can precede the first assistant event. It cannot select the
 	// message for this turn, nor supply arguments for a different message.
 	matchesMessage := func(id string) bool {
+		if acc.isIgnoredMessage(id) {
+			return false
+		}
 		if id == "" {
 			return true
 		}
-		if res.MessageID != "" {
-			return res.MessageID == id
+		if acc.res.MessageID != "" {
+			return acc.res.MessageID == id
 		}
-		res.MessageID = id
-		for toolID, lease := range tools.leases {
+		acc.res.MessageID = id
+		for toolID, lease := range acc.tools.leases {
 			if lease.MessageID != "" && lease.MessageID != id {
-				delete(tools.leases, toolID)
+				delete(acc.tools.leases, toolID)
 			}
 		}
-		if len(tools.leases) == 0 && !gotToolUse {
+		if len(acc.tools.leases) == 0 && !acc.gotToolUse {
 			wait.stop()
 		}
 		return true
 	}
 
-	hasTools := func() bool { return gotToolUse || (!gotFinalMsg && len(tools.leases) > 0) }
+	hasTools := func() bool { return acc.gotToolUse || (!acc.gotFinalMsg && len(acc.tools.leases) > 0) }
 	finish := func() (*TurnResult, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if hasTools() {
-			if res.StopReason == "cancelled" || res.StopReason == "length" {
-				return nil, fmt.Errorf("amp tool turn interrupted: %s", res.StopReason)
+			if acc.res.StopReason == "cancelled" || acc.res.StopReason == "length" {
+				return nil, fmt.Errorf("amp tool turn interrupted: %s", acc.res.StopReason)
 			}
-			if !gotFinalMsg {
-				for id := range tools.leases {
-					if _, ok := tools.byID[id]; !ok {
+			if !acc.gotFinalMsg {
+				for id := range acc.tools.leases {
+					if _, ok := acc.tools.byID[id]; !ok {
 						return nil, fmt.Errorf("amp lease %q ended without a complete tool identity", id)
 					}
 				}
-				for _, block := range blocks {
+				for _, block := range acc.blocks {
 					if block.typ == "tool_use" && block.toolID == "" {
 						return nil, errors.New("amp tool block ended without an ID")
 					}
 				}
 			}
-			calls, err := tools.commit(ctx, cb)
+			calls, err := acc.tools.commit(ctx, cb)
 			if err != nil {
 				return nil, err
 			}
+			acc.res.Leases = acc.res.Leases[:0]
 			for _, call := range calls {
-				if lease, ok := tools.leases[call.ID]; ok {
-					res.Leases = append(res.Leases, lease)
+				if lease, ok := acc.tools.leases[call.ID]; ok {
+					acc.res.Leases = append(acc.res.Leases, lease)
 				}
 			}
-			res.ToolCalls = calls
-			res.StopReason = "tool_calls"
+			acc.res.ToolCalls = calls
+			acc.res.StopReason = "tool_calls"
 		}
 		maxIdx := -1
-		for idx := range blocks {
+		for idx := range acc.blocks {
 			if idx > maxIdx {
 				maxIdx = idx
 			}
 		}
 		var textBuf, thinkBuf strings.Builder
 		for i := 0; i <= maxIdx; i++ {
-			b, ok := blocks[i]
+			b, ok := acc.blocks[i]
 			if !ok {
 				continue
 			}
@@ -998,21 +1246,22 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				textBuf.WriteString(b.text)
 			case "thinking":
 				thinkBuf.WriteString(b.thinking)
-				if b.signature != "" && res.Signature == "" {
-					res.Signature = b.signature
+				if b.signature != "" && acc.res.Signature == "" {
+					acc.res.Signature = b.signature
 				}
 			}
 		}
-		if res.Text == "" && textBuf.Len() > 0 {
-			res.Text = textBuf.String()
+		if acc.res.Text == "" && textBuf.Len() > 0 {
+			acc.res.Text = textBuf.String()
 		}
-		if res.Thinking == "" && thinkBuf.Len() > 0 {
-			res.Thinking = thinkBuf.String()
+		if acc.res.Thinking == "" && thinkBuf.Len() > 0 {
+			acc.res.Thinking = thinkBuf.String()
 		}
-		if res.StopReason == "" {
-			res.StopReason = "stop"
+		if acc.res.StopReason == "" {
+			acc.res.StopReason = "stop"
 		}
-		return &res, nil
+		resCopy := acc.res
+		return &resCopy, nil
 	}
 
 	for {
@@ -1034,18 +1283,33 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				wait.remaining--
 			}
 			if !ok {
+				closeErr := s.CloseErr()
+				stopping := s.ActorStopping()
+				if acc.gotFinalMsg && !hasTools() {
+					return finish()
+				}
+				// Reconnectable actor/socket closures (actor.stopped, ws.going_away, ACTOR_STOPPING)
+				// must never silently truncate partial streaming text; return a typed SessionClosedError
+				// so outbound.go can reconnect and resume from the last observed seq cursor.
+				if stopping || IsReconnectableSessionError(closeErr) {
+					return nil, &SessionClosedError{Err: closeErr, ActorStopping: stopping}
+				}
 				// A closed socket is not a terminal tool event. In particular it
 				// must not turn an unfinished call into a successful tool turn.
 				if !hasTools() {
 					result, err := finish()
-					if err != nil || gotFinalMsg || result.Text != "" {
+					if err != nil || acc.gotFinalMsg || result.Text != "" {
 						return result, err
 					}
 				}
-				if s.closeErr != nil {
-					return nil, fmt.Errorf("amp thread session closed: %w", s.closeErr)
+				if closeErr != nil {
+					return nil, &SessionClosedError{Err: closeErr}
 				}
 				return nil, errors.New("amp thread session closed before turn completed")
+			}
+
+			if seq := extractEventSeq(ev.Raw); seq >= 1 {
+				s.AdvanceResumeSeq(seq)
 			}
 
 			switch ev.Type {
@@ -1054,35 +1318,35 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if err := json.Unmarshal(ev.Raw, &d); err != nil {
 					continue
 				}
-				if d.ParentToolCallID != "" || (d.Role != "" && d.Role != "assistant") || replayedTools(d.Blocks, ignored) || !matchesMessage(d.MessageID) {
+				if d.ParentToolCallID != "" || (d.Role != "" && d.Role != "assistant") || replayedTools(d.Blocks, acc.ignored) || !matchesMessage(d.MessageID) {
 					continue
 				}
 				if d.State == "error" && hasTools() {
 					return nil, errors.New("amp tool generation failed")
 				}
 				if d.State == "aborted" || d.State == "cancelled" {
-					res.StopReason = "cancelled"
+					acc.res.StopReason = "cancelled"
 					return finish()
 				}
-				if gotFinalMsg {
+				if acc.gotFinalMsg {
 					continue
 				}
 				if d.Usage != nil {
-					res.Usage = d.Usage
+					acc.res.Usage = d.Usage
 				}
 				mode := d.ContentMode
 				if mode == "" {
 					mode = "append"
 				}
 				for offset, blk := range d.Blocks {
-					if _, skip := ignored[blk.ID]; skip && blk.Type == "tool_use" {
+					if _, skip := acc.ignored[blk.ID]; skip && blk.Type == "tool_use" {
 						continue
 					}
 					idx := d.BlockIndex + offset
-					cur, exists := blocks[idx]
+					cur, exists := acc.blocks[idx]
 					if !exists {
-						cur = &blockState{typ: blk.Type}
-						blocks[idx] = cur
+						cur = &turnBlockState{typ: blk.Type}
+						acc.blocks[idx] = cur
 					}
 					switch blk.Type {
 					case "text":
@@ -1094,6 +1358,10 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 						if mode == "snapshot" {
 							if strings.HasPrefix(blk.Text, cur.text) {
 								delta = blk.Text[len(cur.text):]
+							} else if strings.HasPrefix(blk.Text, acc.emittedText) {
+								delta = blk.Text[len(acc.emittedText):]
+							} else if strings.HasPrefix(acc.emittedText, blk.Text) {
+								delta = ""
 							} else {
 								delta = blk.Text
 							}
@@ -1102,10 +1370,7 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 							delta = blk.Text
 							cur.text += blk.Text
 						}
-						if delta != "" && cb != nil && cb.OnTextDelta != nil {
-							sentText = true
-							cb.OnTextDelta(delta)
-						}
+						emitText(delta)
 
 					case "thinking":
 						cur.typ = "thinking"
@@ -1113,6 +1378,10 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 						if mode == "snapshot" {
 							if strings.HasPrefix(blk.Thinking, cur.thinking) {
 								delta = blk.Thinking[len(cur.thinking):]
+							} else if strings.HasPrefix(blk.Thinking, acc.emittedThinking) {
+								delta = blk.Thinking[len(acc.emittedThinking):]
+							} else if strings.HasPrefix(acc.emittedThinking, blk.Thinking) {
+								delta = ""
 							} else {
 								delta = blk.Thinking
 							}
@@ -1121,22 +1390,15 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 							delta = blk.Thinking
 							cur.thinking += blk.Thinking
 						}
-						if blk.Signature != "" {
-							if cur.signature != blk.Signature {
-								cur.signature = blk.Signature
-								if cb != nil && cb.OnSignature != nil {
-									cb.OnSignature(blk.Signature)
-								}
-							}
+						if blk.Signature != "" && cur.signature != blk.Signature {
+							cur.signature = blk.Signature
+							emitSignature(blk.Signature)
 						}
-						if delta != "" && cb != nil && cb.OnThinkingDelta != nil {
-							sentThinking = true
-							cb.OnThinkingDelta(delta)
-						}
+						emitThinking(delta)
 
 					case "tool_use":
 						cur.typ = "tool_use"
-						gotToolUse = true
+						acc.gotToolUse = true
 						if blk.ID != "" {
 							cur.toolID = blk.ID
 						}
@@ -1147,15 +1409,15 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 						if blk.Complete != nil && *blk.Complete {
 							input = blk.Input
 						}
-						tools.observe(cur.toolID, cur.toolName, input)
+						acc.tools.observe(cur.toolID, cur.toolName, input)
 					}
 				}
 				if d.State == "tool_use" {
-					gotToolUse = true
+					acc.gotToolUse = true
 				}
 				if hasTools() && (d.State == "tool_use" || d.State == "complete") {
 					wait.start(leaseWait)
-				} else if len(tools.leases) > 0 && (len(d.Blocks) > 0 || d.State == "generating") {
+				} else if len(acc.tools.leases) > 0 && (len(d.Blocks) > 0 || d.State == "generating") {
 					wait.start(generationSilence)
 				}
 
@@ -1168,31 +1430,31 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					continue
 				}
 				state := me.Message.State
-				if state == nil || replayedTools(me.Message.Content, ignored) || !matchesMessage(me.Message.MessageID) {
+				if state == nil || replayedTools(me.Message.Content, acc.ignored) || !matchesMessage(me.Message.MessageID) {
 					continue
 				}
 				if state.Type == "cancelled" || state.Type == "aborted" {
-					res.StopReason = "cancelled"
+					acc.res.StopReason = "cancelled"
 					return finish()
 				}
 				if state.Type != "complete" && state.Type != "tool_use" && state.StopReason != "tool_use" {
-					if !gotFinalMsg && len(tools.leases) > 0 && (state.Type == "generating" || state.Type == "streaming") {
+					if !acc.gotFinalMsg && len(acc.tools.leases) > 0 && (state.Type == "generating" || state.Type == "streaming") {
 						wait.start(generationSilence)
 					}
 					continue
 				}
-				if err := tools.snapshot(me.Message.Content, ignored); err != nil {
+				if err := acc.tools.snapshot(me.Message.Content, acc.ignored); err != nil {
 					return nil, err
 				}
-				firstFinal := !gotFinalMsg
-				gotFinalMsg = true
-				gotToolUse = len(tools.calls) > 0
-				if !gotToolUse && (state.Type == "tool_use" || state.StopReason == "tool_use") {
+				firstFinal := !acc.gotFinalMsg
+				acc.gotFinalMsg = true
+				acc.gotToolUse = len(acc.tools.calls) > 0
+				if !acc.gotToolUse && (state.Type == "tool_use" || state.StopReason == "tool_use") {
 					return nil, errors.New("amp tool turn ended without a tool identity")
 				}
-				res.StopReason = "stop"
+				acc.res.StopReason = "stop"
 				if me.Message.Usage != nil {
-					res.Usage = me.Message.Usage
+					acc.res.Usage = me.Message.Usage
 				}
 
 				var textBuf, thinkBuf strings.Builder
@@ -1205,30 +1467,35 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					case "thinking":
 						thinkBuf.WriteString(b.Thinking)
 						if b.Signature != "" {
-							res.Signature = b.Signature
+							acc.res.Signature = b.Signature
+							emitSignature(b.Signature)
 						}
 					}
 				}
-				if textBuf.Len() > 0 {
-					if res.Text == "" && !sentText && cb != nil && cb.OnTextDelta != nil {
-						cb.OnTextDelta(textBuf.String())
+				if fullText := textBuf.String(); fullText != "" {
+					if acc.emittedText == "" {
+						emitText(fullText)
+					} else if strings.HasPrefix(fullText, acc.emittedText) && len(fullText) > len(acc.emittedText) {
+						emitText(fullText[len(acc.emittedText):])
 					}
-					res.Text = textBuf.String()
+					acc.res.Text = fullText
 				}
-				if thinkBuf.Len() > 0 {
-					if res.Thinking == "" && !sentThinking && cb != nil && cb.OnThinkingDelta != nil {
-						cb.OnThinkingDelta(thinkBuf.String())
+				if fullThink := thinkBuf.String(); fullThink != "" {
+					if acc.emittedThinking == "" {
+						emitThinking(fullThink)
+					} else if strings.HasPrefix(fullThink, acc.emittedThinking) && len(fullThink) > len(acc.emittedThinking) {
+						emitThinking(fullThink[len(acc.emittedThinking):])
 					}
-					res.Thinking = thinkBuf.String()
+					acc.res.Thinking = fullThink
 				}
 				if state.StopReason == "max_tokens" {
-					res.StopReason = "length"
+					acc.res.StopReason = "length"
 					return finish()
 				}
-				if !gotToolUse {
+				if !acc.gotToolUse {
 					return finish()
 				}
-				if tools.ready() {
+				if acc.tools.ready() {
 					wait.drain(s.eventsCh)
 				} else if firstFinal {
 					wait.start(leaseWait)
@@ -1243,26 +1510,29 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 					continue
 				}
 				// Ignore stale replayed tool_lease for tool calls we already submitted results for.
-				if _, ignore := ignored[tl.ToolCallID]; ignore {
+				if _, ignore := acc.ignored[tl.ToolCallID]; ignore {
 					if err := s.AckToolLease(ctx, tl.ToolCallID); err != nil {
 						slog.Warn("amp replayed lease acknowledgement failed", "error", err)
 					}
 					continue
 				}
-				if tl.MessageID != "" && res.MessageID != "" && tl.MessageID != res.MessageID {
+				if acc.isIgnoredMessage(tl.MessageID) {
 					continue
 				}
-				if _, present := tools.byID[tl.ToolCallID]; gotFinalMsg && !present {
+				if tl.MessageID != "" && acc.res.MessageID != "" && tl.MessageID != acc.res.MessageID {
+					continue
+				}
+				if _, present := acc.tools.byID[tl.ToolCallID]; acc.gotFinalMsg && !present {
 					continue
 				}
 				// Re-ack duplicates, but never use an unacknowledged lease as input.
 				if err := s.AckToolLease(ctx, tl.ToolCallID); err != nil {
 					return nil, err
 				}
-				tools.lease(tl)
-				if gotFinalMsg && tools.ready() {
+				acc.tools.lease(tl)
+				if acc.gotFinalMsg && acc.tools.ready() {
 					wait.drain(s.eventsCh)
-				} else if !gotFinalMsg && wait.deadline == nil && !wait.draining {
+				} else if !acc.gotFinalMsg && wait.deadline == nil && !wait.draining {
 					wait.start(generationSilence)
 				}
 
@@ -1271,22 +1541,25 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 				if json.Unmarshal(ev.Raw, &rev) != nil || rev.ToolCallID == "" {
 					continue
 				}
-				_, called := tools.byID[rev.ToolCallID]
-				_, leased := tools.leases[rev.ToolCallID]
-				if called || (leased && !gotFinalMsg) {
+				_, called := acc.tools.byID[rev.ToolCallID]
+				_, leased := acc.tools.leases[rev.ToolCallID]
+				if called || (leased && !acc.gotFinalMsg) {
 					return nil, rev.err()
 				}
-				delete(tools.leases, rev.ToolCallID)
+				delete(acc.tools.leases, rev.ToolCallID)
 
 			case "agent_state":
 				var as AgentStateEvent
 				if err := json.Unmarshal(ev.Raw, &as); err != nil {
 					continue
 				}
-				if as.MessageID != "" && res.MessageID != "" && as.MessageID != res.MessageID {
+				if acc.isIgnoredMessage(as.MessageID) {
 					continue
 				}
-				if as.State == "idle" && (gotFinalMsg || hasTools()) {
+				if as.MessageID != "" && acc.res.MessageID != "" && as.MessageID != acc.res.MessageID {
+					continue
+				}
+				if as.State == "idle" && (acc.gotFinalMsg || hasTools()) {
 					wait.drain(s.eventsCh)
 				}
 
@@ -1312,13 +1585,21 @@ func (s *ThreadSession) WaitTurn(ctx context.Context, cb *StreamCallbacks) (*Tur
 
 			case "error":
 				var se SimpleErrorEvent
-				if err := json.Unmarshal(ev.Raw, &se); err == nil && se.Message != "" {
-					return nil, classifySimpleError(&se)
+				if err := json.Unmarshal(ev.Raw, &se); err == nil {
+					if strings.EqualFold(strings.TrimSpace(se.Code), "ACTOR_STOPPING") {
+						// Mirrors Amp CLI handleServerMessage: hold state until the socket closes
+						// with actor.stopped and triggers reconnect + resume.
+						s.actorStopping.Store(true)
+						continue
+					}
+					if se.Message != "" {
+						return nil, classifySimpleError(&se)
+					}
 				}
 				return nil, fmt.Errorf("amp server error: %s", string(ev.Raw))
 
 			case "cancelled":
-				res.StopReason = "cancelled"
+				acc.res.StopReason = "cancelled"
 				return finish()
 			}
 		}

@@ -398,11 +398,15 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	importedHistory := false
 	importedAutoStarts := false
 	reattachedThisTurn := false
+	turnResumeVersion := 0
+	priorAssistantMsgID := ""
 
 	ta := buildAmpThreadAgent(&chatReq)
 
 	if reused {
 		sessionMode = "reused"
+		turnResumeVersion = pt.resumeVersion
+		priorAssistantMsgID = pt.lastAssistantMessageID
 		if pt.hostname != "" {
 			hostname = pt.hostname
 		}
@@ -417,6 +421,16 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				reattachedSess, rerr := attachAndBootstrapSession(
 					ctx, client, pt.threadID, ta, &chatReq, hostname, wsPath, projectDisplay, pt.pendingToolIDs,
 				)
+				if rerr != nil && IsReconnectableDialError(rerr) && ctx.Err() == nil {
+					if maxAttempts := int(wsReconnectMaxAttempts.Load()); maxAttempts > 1 {
+						reattachedSess, _, rerr = reconnectSessionForTurn(
+							ctx, client, pt.threadID, ta, &chatReq,
+							hostname, wsPath, projectDisplay,
+							0, true, pt.pendingToolIDs,
+							1, maxAttempts,
+						)
+					}
+				}
 				if errors.Is(rerr, errLeaseRevoked) {
 					pt.mu.Unlock()
 					return nil, rerr
@@ -435,6 +449,8 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 					pt = nil
 					reused = false
 					sessionMode = "new"
+					turnResumeVersion = 0
+					priorAssistantMsgID = ""
 				}
 			} else {
 				pt.session = nil
@@ -442,7 +458,12 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				pt = nil
 				reused = false
 				sessionMode = "new"
+				turnResumeVersion = 0
+				priorAssistantMsgID = ""
 			}
+		}
+		if reused && pt.session != nil && pt.session.ResumeVersion() > turnResumeVersion {
+			turnResumeVersion = pt.session.ResumeVersion()
 		}
 	}
 
@@ -548,6 +569,10 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				"anthropic.temperature": *chatReq.Temperature,
 			})
 		}
+		turnResumeVersion = resumeVersion
+		if sv := sess.ResumeVersion(); sv > turnResumeVersion {
+			turnResumeVersion = sv
+		}
 
 		pt = &PooledThread{
 			threadID:       creds.ThreadID,
@@ -560,6 +585,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			hostname:       hostname,
 			workspacePath:  wsPath,
 			projectDisplay: projectDisplay,
+			resumeVersion:  turnResumeVersion,
 			ephemeral:      ephemeral,
 			pendingToolIDs: make(map[string]struct{}),
 			lastUsed:       time.Now(),
@@ -572,90 +598,72 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 	costURL := threadURL + "/usage"
 	created := time.Now().Unix()
 
-	// Dispatch the next turn into threadActor (with one automatic re-attach retry if a live pooled WS just closed).
+	// Dispatch the next turn into threadActor (with CLI-style reconnect + idempotent replay on
+	// dead pooled sockets, actor.stopped, ACTOR_STOPPING, AUTHORIZATION_EXPIRED, or -32603).
 	// For tool-less ephemeral turns sent via client_append_user_msg, delegate archival directly to Amp via archiveAfterTurn.
 	archiveViaRPC := ephemeral && len(chatReq.Tools) == 0
 	archivedByRPC := false
 	submittedToolIDs := make(map[string]struct{})
-	dispatchErr := func() error {
-		if reused {
-			var matchingTools []ampMessage
-			if len(pt.pendingToolIDs) > 0 {
-				for _, tm := range trail {
-					if tm.Role != "tool" || tm.ToolCallID == "" {
-						continue
-					}
-					if _, pending := pt.pendingToolIDs[tm.ToolCallID]; !pending {
-						continue
-					}
-					matchingTools = append(matchingTools, tm)
-					submittedToolIDs[tm.ToolCallID] = struct{}{}
-				}
-				if len(matchingTools) > 0 {
-					// Fold trailing text-only <system-reminder>/<system-notice>/<irc> envelopes into the last
-					// tool result so the live thread receives the notice in the same turn without splitting
-					// or queuing a phantom follow-up turn.
-					if mergedUser, ok := mergeAmpUserMessages(trail); ok && len(mergedUser.Images) == 0 && mergedUser.Text != "" {
-						lastIdx := len(matchingTools) - 1
-						if matchingTools[lastIdx].Text != "" {
-							matchingTools[lastIdx].Text += "\n\n" + mergedUser.Text
-						} else {
-							matchingTools[lastIdx].Text = mergedUser.Text
-						}
-					}
+	sentToolResults := make(map[string]bool)
+	turnUserMsgID := NewMessageID()
+
+	var matchingTools []ampMessage
+	if reused && len(pt.pendingToolIDs) > 0 {
+		for _, tm := range trail {
+			if tm.Role != "tool" || tm.ToolCallID == "" {
+				continue
+			}
+			if _, pending := pt.pendingToolIDs[tm.ToolCallID]; !pending {
+				continue
+			}
+			matchingTools = append(matchingTools, tm)
+			submittedToolIDs[tm.ToolCallID] = struct{}{}
+		}
+		if len(matchingTools) > 0 {
+			// Fold trailing text-only <system-reminder>/<system-notice>/<irc> envelopes into the last
+			// tool result so the live thread receives the notice in the same turn without splitting
+			// or queuing a phantom follow-up turn.
+			if mergedUser, ok := mergeAmpUserMessages(trail); ok && len(mergedUser.Images) == 0 && mergedUser.Text != "" {
+				lastIdx := len(matchingTools) - 1
+				if matchingTools[lastIdx].Text != "" {
+					matchingTools[lastIdx].Text += "\n\n" + mergedUser.Text
+				} else {
+					matchingTools[lastIdx].Text = mergedUser.Text
 				}
 			}
+		}
+	}
 
-			dispatchReusedOnce := func() error {
+	dispatchOnce := func(drainStale bool) error {
+		if reused {
+			if drainStale {
 				if err := pt.session.DrainStaleEvents(ctx, pt.pendingToolIDs); err != nil {
 					return err
 				}
-				if len(matchingTools) > 0 {
-					for _, tm := range matchingTools {
-						if err := pt.session.SendToolResult(ctx, tm.ToolCallID, tm.Text, tm.IsError); err != nil {
-							return fmt.Errorf("amp send tool result failed: %w", err)
-						}
+			}
+			if len(matchingTools) > 0 {
+				for _, tm := range matchingTools {
+					if sentToolResults[tm.ToolCallID] {
+						continue
 					}
-					return nil
-				}
-				if mergedUser, ok := mergeAmpUserMessages(trail); ok {
-					_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(mergedUser), "", archiveViaRPC)
-					if err == nil {
-						archivedByRPC = archiveViaRPC
+					if err := pt.session.SendToolResult(ctx, tm.ToolCallID, tm.Text, tm.IsError); err != nil {
+						return fmt.Errorf("amp send tool result failed: %w", err)
 					}
-					return err
+					sentToolResults[tm.ToolCallID] = true
 				}
-				last := trail[len(trail)-1]
-				_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", archiveViaRPC)
+				return nil
+			}
+			if mergedUser, ok := mergeAmpUserMessages(trail); ok {
+				_, err := pt.session.AppendUserMessageWithID(ctx, turnUserMsgID, buildUserContentBlocks(mergedUser), "", archiveViaRPC)
 				if err == nil {
 					archivedByRPC = archiveViaRPC
 				}
 				return err
 			}
-
-			err := dispatchReusedOnce()
-			if err != nil && !errors.Is(err, errLeaseRevoked) && !reattachedThisTurn && pt.threadID != "" && ctx.Err() == nil {
-				oldSess := pt.session
-				pt.session = nil
-				if oldSess != nil {
-					_ = oldSess.Close()
-				}
-				newSess, rerr := attachAndBootstrapSession(
-					ctx, client, pt.threadID, ta, &chatReq, hostname, wsPath, projectDisplay, pt.pendingToolIDs,
-				)
-				if rerr == nil {
-					pt.session = newSess
-					sessionMode = "reattached"
-					reattachedThisTurn = true
-					err = dispatchReusedOnce()
-				} else if errors.Is(rerr, errLeaseRevoked) {
-					return rerr
-				}
-			}
+			last := trail[len(trail)-1]
+			_, err := pt.session.AppendUserMessageWithID(ctx, turnUserMsgID, buildUserContentBlocks(last), "", archiveViaRPC)
 			if err == nil {
-				for tid := range submittedToolIDs {
-					delete(pt.pendingToolIDs, tid)
-				}
+				archivedByRPC = archiveViaRPC
 			}
 			return err
 		}
@@ -667,7 +675,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 			}
 			last := chatReq.Messages[len(chatReq.Messages)-1]
 			if last.Role == "assistant" {
-				_, err := pt.session.AppendUserMessage(ctx, []map[string]any{
+				_, err := pt.session.AppendUserMessageWithID(ctx, turnUserMsgID, []map[string]any{
 					{"type": "text", "text": "Continue."},
 				}, "", archiveViaRPC)
 				if err == nil {
@@ -675,7 +683,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				}
 				return err
 			}
-			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(last), "", archiveViaRPC)
+			_, err := pt.session.AppendUserMessageWithID(ctx, turnUserMsgID, buildUserContentBlocks(last), "", archiveViaRPC)
 			if err == nil {
 				archivedByRPC = archiveViaRPC
 			}
@@ -683,7 +691,7 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		}
 
 		if len(chatReq.Messages) == 1 {
-			_, err := pt.session.AppendUserMessage(ctx, buildUserContentBlocks(chatReq.Messages[0]), "", archiveViaRPC)
+			_, err := pt.session.AppendUserMessageWithID(ctx, turnUserMsgID, buildUserContentBlocks(chatReq.Messages[0]), "", archiveViaRPC)
 			if err == nil {
 				archivedByRPC = archiveViaRPC
 			}
@@ -692,11 +700,91 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 
 		// Fallback if POST /import failed on cold-start multi-turn request.
 		transcript := formatHistoryFallback(chatReq.Messages)
-		_, err := pt.session.AppendUserMessage(ctx, []map[string]any{{"type": "text", "text": transcript}}, "", archiveViaRPC)
+		_, err := pt.session.AppendUserMessageWithID(ctx, turnUserMsgID, []map[string]any{{"type": "text", "text": transcript}}, "", archiveViaRPC)
 		if err == nil {
 			archivedByRPC = archiveViaRPC
 		}
 		return err
+	}
+
+	dispatchErr := func() error {
+		maxDispatchReconnects := int(wsReconnectMaxAttempts.Load())
+		if maxDispatchReconnects < 0 {
+			maxDispatchReconnects = 0
+		}
+		var err error
+		for attempt := 0; ; {
+			err = dispatchOnce(reused && (attempt == 0 || len(matchingTools) > 0))
+			if pt.session != nil && pt.session.ResumeVersion() > turnResumeVersion {
+				turnResumeVersion = pt.session.ResumeVersion()
+			}
+			if err == nil {
+				for tid := range submittedToolIDs {
+					delete(pt.pendingToolIDs, tid)
+				}
+				return nil
+			}
+			if errors.Is(err, errLeaseRevoked) || ctx.Err() != nil || pt.threadID == "" {
+				return err
+			}
+
+			firstReusedDeadRetry := reused && !reattachedThisTurn && attempt == 0
+			reconnectable := IsReconnectableSessionError(err)
+			if !firstReusedDeadRetry && (!reconnectable || attempt >= maxDispatchReconnects) {
+				return err
+			}
+
+			oldSess := pt.session
+			pt.session = nil
+			if oldSess != nil {
+				_ = oldSess.Close()
+			}
+
+			var (
+				newSess *ThreadSession
+				rerr    error
+			)
+			// When reconnecting after a live socket closed/stopped mid-dispatch, resume from
+			// turnResumeVersion (unless reused without a tracked seq yet) so any already-committed
+			// turn output is replayed instead of skipped.
+			useCredsVer := firstReusedDeadRetry && (!reconnectable || turnResumeVersion == 0)
+			ackIDs := pt.pendingToolIDs
+			if len(matchingTools) == 0 {
+				ackIDs = nil
+			}
+			if firstReusedDeadRetry {
+				newSess, rerr = attachAndBootstrapSessionWithOptions(
+					ctx, client, pt.threadID, ta, &chatReq,
+					hostname, wsPath, projectDisplay,
+					turnResumeVersion, useCredsVer, ackIDs,
+				)
+				attempt++
+				if rerr != nil && IsReconnectableDialError(rerr) && attempt < maxDispatchReconnects {
+					newSess, attempt, rerr = reconnectSessionForTurn(
+						ctx, client, pt.threadID, ta, &chatReq,
+						hostname, wsPath, projectDisplay,
+						turnResumeVersion, useCredsVer, ackIDs,
+						attempt, maxDispatchReconnects,
+					)
+				}
+			} else {
+				newSess, attempt, rerr = reconnectSessionForTurn(
+					ctx, client, pt.threadID, ta, &chatReq,
+					hostname, wsPath, projectDisplay,
+					turnResumeVersion, useCredsVer, ackIDs,
+					attempt, maxDispatchReconnects,
+				)
+			}
+			if errors.Is(rerr, errLeaseRevoked) {
+				return rerr
+			}
+			if rerr != nil {
+				return err
+			}
+			pt.session = newSess
+			sessionMode = "reattached"
+			reattachedThisTurn = true
+		}
 	}()
 	// Emit synthetic X-Amp-* headers immediately (after any re-attach upgrade) so even failed executions record the thread link.
 	syntheticHeaders := buildAmpSyntheticHeaders(threadID, threadURL, costURL, sessionMode, hostname, wsPath, "", nil)
@@ -752,12 +840,14 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				sess := pt.session
 				pt.session = nil
 				pt.mu.Unlock()
-				_ = sess.Close()
+				if sess != nil {
+					_ = sess.Close()
+				}
 			}
 			close(ch)
 		}()
 
-		turn, err := pt.session.WaitTurn(streamCtx, &StreamCallbacks{
+		turnCB := &StreamCallbacks{
 			OnTextDelta: func(text string) {
 				send(makeAmpStreamEvent(ampEventDelta, ampDeltaPayload{Text: text}))
 			},
@@ -776,7 +866,64 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 				}))
 			},
 			IgnoreToolIDs: submittedToolIDs,
-		})
+		}
+		acc := newTurnAccumulator(turnCB)
+		maxReconnects := int(wsReconnectMaxAttempts.Load())
+		if maxReconnects < 0 {
+			maxReconnects = 0
+		}
+
+		var (
+			turn *TurnResult
+			err  error
+		)
+		for attempt := 0; ; {
+			turn, err = pt.session.waitTurnWithAccumulator(streamCtx, turnCB, acc)
+			if pt.session != nil && pt.session.ResumeVersion() > turnResumeVersion {
+				turnResumeVersion = pt.session.ResumeVersion()
+			}
+			if err == nil || streamCtx.Err() != nil {
+				break
+			}
+			if !IsReconnectableSessionError(err) || threadID == "" || attempt >= maxReconnects {
+				break
+			}
+
+			oldSess := pt.session
+			pt.session = nil
+			if oldSess != nil {
+				_ = oldSess.Close()
+			}
+			acc.prepareForReconnect()
+			if priorAssistantMsgID != "" {
+				if acc.ignoredMessages == nil {
+					acc.ignoredMessages = make(map[string]struct{}, 1)
+				}
+				acc.ignoredMessages[priorAssistantMsgID] = struct{}{}
+			}
+
+			slog.Warn("amp thread session closed mid-turn; reconnecting and resuming",
+				"thread_id", threadID,
+				"attempt", attempt+1,
+				"max_attempts", maxReconnects,
+				"resume_version", turnResumeVersion,
+				"error", err,
+			)
+
+			newSess, usedAttempts, rerr := reconnectSessionForTurn(
+				streamCtx, client, threadID, ta, &chatReq,
+				hostname, wsPath, projectDisplay,
+				turnResumeVersion, false, nil,
+				attempt, maxReconnects,
+			)
+			attempt = usedAttempts
+			if rerr != nil {
+				err = fmt.Errorf("%w (reconnect failed after %d attempt(s): %v)", err, attempt, rerr)
+				break
+			}
+			pt.session = newSess
+			sessionMode = "reattached"
+		}
 		if streamCtx.Err() != nil {
 			return
 		}
@@ -868,6 +1015,15 @@ func (e *ampExecutor) DoStream(ctx context.Context, req *httpclient.Request) (st
 		}
 		pt.msgCount = len(updatedConv)
 		pt.lastMsgHash = canonicalMessageHash(assistantMsg)
+		if pt.session != nil && pt.session.ResumeVersion() > turnResumeVersion {
+			turnResumeVersion = pt.session.ResumeVersion()
+		}
+		if turnResumeVersion > pt.resumeVersion {
+			pt.resumeVersion = turnResumeVersion
+		}
+		if turn.MessageID != "" {
+			pt.lastAssistantMessageID = turn.MessageID
+		}
 		pt.ephemeral = ephemeral
 
 		if streamCtx.Err() != nil {
@@ -1019,6 +1175,24 @@ func attachAndBootstrapSession(
 	hostname, wsPath, projectDisplay string,
 	ackToolIDs map[string]struct{},
 ) (*ThreadSession, error) {
+	return attachAndBootstrapSessionWithOptions(
+		ctx, client, threadID, ta, chatReq,
+		hostname, wsPath, projectDisplay,
+		0, true, ackToolIDs,
+	)
+}
+
+func attachAndBootstrapSessionWithOptions(
+	ctx context.Context,
+	client *Client,
+	threadID string,
+	ta *ThreadAgent,
+	chatReq *ampChatRequest,
+	hostname, wsPath, projectDisplay string,
+	resumeVersion int,
+	useCredsVersion bool,
+	ackToolIDs map[string]struct{},
+) (*ThreadSession, error) {
 	creds, err := client.AttachThreadActor(ctx, threadID, ta)
 	if err != nil {
 		return nil, fmt.Errorf("amp attach threadActor failed: %w", err)
@@ -1037,15 +1211,74 @@ func attachAndBootstrapSession(
 		_ = sess.Close()
 		return nil, fmt.Errorf("amp executor_bootstrap (reattach) failed: %w", err)
 	}
-	if _, err := sess.Resume(ctx, creds.ThreadVersion); err != nil {
+	targetVersion := resumeVersion
+	if useCredsVersion {
+		targetVersion = creds.ThreadVersion
+	}
+	if _, err := sess.Resume(ctx, targetVersion); err != nil {
 		_ = sess.Close()
 		return nil, fmt.Errorf("amp client_resume (reattach) failed: %w", err)
 	}
-	if err := sess.DrainStaleEvents(ctx, ackToolIDs); err != nil {
-		_ = sess.Close()
-		return nil, err
+	// Between-turn re-attach drains buffered idle events and catches revoked tool leases.
+	// Mid-turn reconnect MUST NOT drain eventsCh because client_resume immediately replays
+	// in-flight turn output (message_added / tool_lease / error_set) into eventsCh.
+	if useCredsVersion || len(ackToolIDs) > 0 {
+		if err := sess.DrainStaleEvents(ctx, ackToolIDs); err != nil {
+			_ = sess.Close()
+			return nil, err
+		}
 	}
 	return sess, nil
+}
+
+func reconnectSessionForTurn(
+	ctx context.Context,
+	client *Client,
+	threadID string,
+	ta *ThreadAgent,
+	chatReq *ampChatRequest,
+	hostname, wsPath, projectDisplay string,
+	resumeVersion int,
+	useCredsVersion bool,
+	ackToolIDs map[string]struct{},
+	attempt int,
+	maxAttempts int,
+) (*ThreadSession, int, error) {
+	var lastErr error
+	for attempt < maxAttempts {
+		attempt++
+		if delay := nextWSReconnectDelay(attempt); delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, attempt, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		sess, err := attachAndBootstrapSessionWithOptions(
+			ctx, client, threadID, ta, chatReq,
+			hostname, wsPath, projectDisplay,
+			resumeVersion, useCredsVersion, ackToolIDs,
+		)
+		if err == nil {
+			return sess, attempt, nil
+		}
+		lastErr = err
+		if !IsReconnectableDialError(err) || ctx.Err() != nil {
+			return nil, attempt, err
+		}
+		slog.Warn("amp thread reconnect attempt failed; will retry",
+			"thread_id", threadID,
+			"attempt", attempt,
+			"max_attempts", maxAttempts,
+			"error", err,
+		)
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("exhausted %d reconnect attempts", maxAttempts)
+	}
+	return nil, attempt, lastErr
 }
 
 func shouldFetchCostInfo(now, lastFetch time.Time, stopReason string, preventFallback bool, pool *ThreadPool) bool {

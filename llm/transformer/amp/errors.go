@@ -12,17 +12,27 @@
 //   同时兼容旧测试或简化响应中的字符串形态，防止反序列化失败退化为无结构 502 错误。
 //   命中订阅配额耗尽（如 subscription_sharing_usage_limit_exceeded / quota-exhausted）时必须映射为 429 并标记 NonRetryable，
 //   阻断编排层与下游重试风暴。
+//   RivetKit 关闭帧（如 actor.stopped / ws.going_away）与 ACTOR_STOPPING / AUTHORIZATION_EXPIRED RPC 错误属于可恢复断连，
+//   由上层执行器按官方 CLI 逻辑自动重连并从 resumeVersion 游标续流，而非直接失败。
 
 package amp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/looplj/axonhub/llm/httpclient"
 )
 
 const (
@@ -487,4 +497,235 @@ func classifySimpleError(se *SimpleErrorEvent) *ActorError {
 	es.Error.Code = se.Code
 	es.Error.Message = se.Message
 	return classifyErrorSet(es, time.Now())
+}
+
+const actorStoppingRPCMessage = "Thread actor is stopping. Reconnect and retry this request."
+
+// RPCError represents a structured JSON-RPC 2.0 error returned by Amp's threadActor.
+type RPCError struct {
+	Method  string
+	Code    int
+	Message string
+	Data    json.RawMessage
+}
+
+func (e *RPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("amp rpc %s error (%d): %s", e.Method, e.Code, e.Message)
+}
+
+// DataCode extracts error.data.code when data is a JSON object.
+func (e *RPCError) DataCode() string {
+	if e == nil || len(e.Data) == 0 {
+		return ""
+	}
+	var payload struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(e.Data, &payload) != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.Code)
+}
+
+// IsActorStopping matches Amp CLI's xJ(err) check for graceful Rivet actor shutdown/redeploy.
+func (e *RPCError) IsActorStopping() bool {
+	if e == nil {
+		return false
+	}
+	return e.Message == actorStoppingRPCMessage || strings.EqualFold(e.DataCode(), "ACTOR_STOPPING")
+}
+
+// IsAuthorizationExpired matches Amp CLI's V_r(err) check for expired wsToken on a live socket.
+func (e *RPCError) IsAuthorizationExpired() bool {
+	if e == nil {
+		return false
+	}
+	return strings.EqualFold(e.DataCode(), "AUTHORIZATION_EXPIRED")
+}
+
+// IsRetryableInternalError matches Amp CLI's Q_r(err) check for JSON-RPC -32603 internal error.
+func (e *RPCError) IsRetryableInternalError() bool {
+	return e != nil && e.Code == -32603
+}
+
+// SessionClosedError wraps an unexpected WebSocket closure observed during WaitTurn.
+type SessionClosedError struct {
+	Err           error
+	ActorStopping bool
+}
+
+func (e *SessionClosedError) Error() string {
+	if e == nil {
+		return "amp thread session closed before turn completed"
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("amp thread session closed: %v", e.Err)
+	}
+	if e.ActorStopping {
+		return "amp thread session closed: actor stopping"
+	}
+	return "amp thread session closed before turn completed"
+}
+
+func (e *SessionClosedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// parseRivetCloseReason mirrors Amp CLI's khr(reason) parser for "<group>.<code>[#<rayId>]".
+func parseRivetCloseReason(reason string) (group, code, rayID string, ok bool) {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	mainPart, ray, _ := strings.Cut(trimmed, "#")
+	g, c, hasDot := strings.Cut(mainPart, ".")
+	if !hasDot || g == "" || c == "" {
+		return "", "", "", false
+	}
+	return strings.ToLower(g), strings.ToLower(c), ray, true
+}
+
+func isTransientRivetGuardCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "service_unavailable",
+		"actor_wake_retries_exceeded",
+		"actor_stopped_while_waiting",
+		"tunnel_request_aborted",
+		"tunnel_message_timeout",
+		"tunnel_response_closed",
+		"gateway_response_start_timeout":
+		return true
+	default:
+		return false
+	}
+}
+
+func isReconnectableCloseError(ce websocket.CloseError) bool {
+	// Never reconnect on explicit auth/conflict/policy rejection codes.
+	if ce.Code == 4401 || ce.Code == 4403 || ce.Code == 4409 || ce.Code == websocket.StatusPolicyViolation {
+		return false
+	}
+	lowerReason := strings.ToLower(strings.TrimSpace(ce.Reason))
+	if strings.Contains(lowerReason, "authentication failed") ||
+		strings.Contains(lowerReason, "unauthorized") ||
+		strings.Contains(lowerReason, "forbidden") ||
+		strings.Contains(lowerReason, "database accessed after actor stopped") {
+		return false
+	}
+
+	if group, code, _, ok := parseRivetCloseReason(ce.Reason); ok {
+		switch group {
+		case "actor":
+			return code == "stopped" || code == "stopping" || code == "restarting"
+		case "ws":
+			return code == "going_away"
+		case "guard":
+			return isTransientRivetGuardCode(code)
+		}
+	}
+
+	switch lowerReason {
+	case "websocket connection closed during shutdown",
+		"envoy shut down",
+		"envoy shutting down",
+		"actor is stopping":
+		return true
+	}
+
+	switch ce.Code {
+	case websocket.StatusGoingAway,
+		websocket.StatusServiceRestart,
+		websocket.StatusTryAgainLater:
+		return true
+	}
+	return false
+}
+
+// IsReconnectableSessionError reports whether an error observed during an Amp turn or RPC
+// matches Amp CLI's reconnectable Rivet/WebSocket disconnect signals (e.g. actor.stopped,
+// ws.going_away, ACTOR_STOPPING, AUTHORIZATION_EXPIRED, or retryable -32603).
+func IsReconnectableSessionError(err error) bool {
+	if err == nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errLeaseRevoked) {
+		return false
+	}
+	var actorErr *ActorError
+	if errors.As(err, &actorErr) {
+		return false
+	}
+	var closedErr *SessionClosedError
+	if errors.As(err, &closedErr) && closedErr.ActorStopping {
+		return true
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		return rpcErr.IsActorStopping() || rpcErr.IsAuthorizationExpired() || rpcErr.IsRetryableInternalError()
+	}
+	var ce websocket.CloseError
+	if errors.As(err, &ce) {
+		return isReconnectableCloseError(ce)
+	}
+	return false
+}
+
+// IsReconnectableDialError reports whether an error during re-attach/dial/bootstrap/resume
+// is a transient Rivet actor wake/stop/redeploy error that should be retried with backoff.
+func IsReconnectableDialError(err error) bool {
+	if err == nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, errLeaseRevoked) {
+		return false
+	}
+	if IsReconnectableSessionError(err) {
+		return true
+	}
+	var httpErr *httpclient.Error
+	if errors.As(err, &httpErr) {
+		if httpErr.StatusCode == http.StatusBadGateway ||
+			httpErr.StatusCode == http.StatusServiceUnavailable ||
+			httpErr.StatusCode == http.StatusGatewayTimeout ||
+			httpErr.StatusCode == http.StatusTooManyRequests {
+			return true
+		}
+		if httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
+			return false
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "database accessed after actor stopped") ||
+		strings.Contains(lower, "http 401") ||
+		strings.Contains(lower, "http 403") ||
+		strings.Contains(lower, "http 404") ||
+		strings.Contains(lower, "http 400") {
+		return false
+	}
+	return strings.Contains(lower, "actor.stopped") ||
+		strings.Contains(lower, "actor.stopping") ||
+		strings.Contains(lower, "actor.restarting") ||
+		strings.Contains(lower, "actor is stopping") ||
+		strings.Contains(lower, "cannot accept new connections while actor is stopping") ||
+		strings.Contains(lower, "actor_wake_retries_exceeded") ||
+		strings.Contains(lower, "actor_stopped_while_waiting") ||
+		strings.Contains(lower, "ws.going_away") ||
+		strings.Contains(lower, "envoy shut down") ||
+		strings.Contains(lower, "envoy shutting down") ||
+		strings.Contains(lower, "http 502") ||
+		strings.Contains(lower, "http 503") ||
+		strings.Contains(lower, "http 504")
 }
