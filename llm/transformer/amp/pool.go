@@ -48,9 +48,11 @@ type PooledThread struct {
 	projectDisplay string
 	exactKey       string
 	looseKey       string
-	msgCount       int
-	lastMsgHash    string
-	ephemeral      bool
+	msgCount               int
+	lastMsgHash            string
+	resumeVersion          int
+	lastAssistantMessageID string
+	ephemeral              bool
 	pendingToolIDs map[string]struct{}
 	indexedTools   []string
 	lastUsed       time.Time

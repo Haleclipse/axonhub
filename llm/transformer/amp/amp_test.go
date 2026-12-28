@@ -14,6 +14,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -3124,6 +3126,524 @@ func TestClassifyAmpErrorSet_ObjectSchemasAndTitleSourceIgnored(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, string(resp.Body), "main turn succeeded")
 	})
+}
+
+func TestIsReconnectableSessionError_MatchesAmpCLIRules(t *testing.T) {
+	reconnectable := []struct {
+		name string
+		err  error
+	}{
+		{"rivet actor.stopped", websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "actor.stopped"}},
+		{"rivet actor.stopped with rayId", websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "actor.stopped#ray_99"}},
+		{"rivet actor.stopping", websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "actor.stopping"}},
+		{"rivet actor.restarting", websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "actor.restarting"}},
+		{"rivet ws.going_away", websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "ws.going_away"}},
+		{"rivet guard wake retries", websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "guard.actor_wake_retries_exceeded"}},
+		{"envoy shutting down", websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "envoy shutting down"}},
+		{"ws StatusGoingAway", websocket.CloseError{Code: websocket.StatusGoingAway, Reason: ""}},
+		{"ws StatusServiceRestart", websocket.CloseError{Code: websocket.StatusServiceRestart, Reason: ""}},
+		{"wrapped SessionClosedError with ActorStopping", &SessionClosedError{Err: io.EOF, ActorStopping: true}},
+		{"RPC ACTOR_STOPPING by code", &RPCError{Method: "client_append_user_msg", Code: -32000, Message: "stopping", Data: json.RawMessage(`{"code":"ACTOR_STOPPING"}`)}},
+		{"RPC ACTOR_STOPPING by message", &RPCError{Method: "client_append_user_msg", Code: -32000, Message: actorStoppingRPCMessage}},
+		{"RPC AUTHORIZATION_EXPIRED", &RPCError{Method: "client_append_user_msg", Code: -32000, Message: "expired", Data: json.RawMessage(`{"code":"AUTHORIZATION_EXPIRED"}`)}},
+		{"RPC internal -32603", &RPCError{Method: "client_append_user_msg", Code: -32603, Message: "internal"}},
+	}
+	for _, tc := range reconnectable {
+		t.Run("reconnectable/"+tc.name, func(t *testing.T) {
+			require.True(t, IsReconnectableSessionError(tc.err))
+		})
+	}
+
+	nonReconnectable := []struct {
+		name string
+		err  error
+	}{
+		{"nil", nil},
+		{"context canceled", context.Canceled},
+		{"context deadline", context.DeadlineExceeded},
+		{"lease revoked", errLeaseRevoked},
+		{"actor model provider error", &ActorError{Code: "MODEL_PROVIDER_ERROR", Message: "quota"}},
+		{"auth failed 1000", websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "Authentication failed"}},
+		{"rivet auth code 4401", websocket.CloseError{Code: 4401, Reason: "actor.stopped"}},
+		{"rivet conflict code 4409", websocket.CloseError{Code: 4409, Reason: "replaced"}},
+		{"policy violation 1008", websocket.CloseError{Code: websocket.StatusPolicyViolation, Reason: "forbidden"}},
+		{"db accessed after actor stopped", websocket.CloseError{Code: websocket.StatusNormalClosure, Reason: "database accessed after actor stopped"}},
+		{"bare EOF without stopping", io.EOF},
+		{"invalid params RPC -32602", &RPCError{Method: "client_append_user_msg", Code: -32602, Message: "Invalid method params"}},
+	}
+	for _, tc := range nonReconnectable {
+		t.Run("non_reconnectable/"+tc.name, func(t *testing.T) {
+			require.False(t, IsReconnectableSessionError(tc.err))
+		})
+	}
+}
+
+func TestAmpOutbound_MidTurnActorStoppedReconnectsResumesAndDedups(t *testing.T) {
+	origBase := wsReconnectBaseDelayNs.Swap(int64(5 * time.Millisecond))
+	origMax := wsReconnectMaxDelayNs.Swap(int64(15 * time.Millisecond))
+	origAttempts := wsReconnectMaxAttempts.Swap(4)
+	defer func() {
+		wsReconnectBaseDelayNs.Store(origBase)
+		wsReconnectMaxDelayNs.Store(origMax)
+		wsReconnectMaxAttempts.Store(origAttempts)
+	}()
+
+	const threadID = "T-01a2ad00-0000-7000-8000-000000000071"
+	var (
+		createCalls    atomic.Int32
+		attachCalls    atomic.Int32
+		deleteCalls    atomic.Int32
+		wsConns        atomic.Int32
+		mu             sync.Mutex
+		resumeVersions []int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if tid, _ := body["threadId"].(string); tid != "" {
+				require.Equal(t, threadID, tid)
+				attachCalls.Add(1)
+				// Server is already at version 6; mid-turn reconnect MUST still pass client's lastSeq (3), not 6.
+				_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
+					ThreadID:      threadID,
+					WSToken:       "ws_reconnect_tok",
+					ThreadVersion: 6,
+				})
+				return
+			}
+			createCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
+				ThreadID:      threadID,
+				WSToken:       "ws_initial_tok",
+				ThreadVersion: 0,
+			})
+		case r.URL.Path == "/api/internal" && r.URL.RawQuery == "deleteThread":
+			deleteCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			connNum := wsConns.Add(1)
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string          `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				if rpc.Method == "client_resume" {
+					var p struct {
+						Version int `json:"version"`
+					}
+					_ = json.Unmarshal(rpc.Params, &p)
+					mu.Lock()
+					resumeVersions = append(resumeVersions, p.Version)
+					mu.Unlock()
+				}
+				result := map[string]any{"ok": true}
+				if rpc.Method == "client_resume" && connNum == 1 {
+					result["replayThroughSeq"] = 2
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": result,
+				}))
+
+				switch rpc.Method {
+				case "client_append_user_msg":
+					// Emit user message seq=3 + partial assistant delta, then abruptly stop actor mid-turn.
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "message_added",
+						"params": map[string]any{
+							"seq": 3,
+							"message": map[string]any{
+								"role":      "user",
+								"messageId": "M-user-71",
+								"content":   []map[string]any{{"type": "text", "text": "hello"}},
+							},
+						},
+					}))
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "delta",
+						"params": map[string]any{
+							"messageId":  "M-asst-71",
+							"role":       "assistant",
+							"blockIndex": 0,
+							"blocks": []map[string]any{{
+								"type": "text",
+								"text": "Hello ",
+							}},
+							"state": "generating",
+						},
+					}))
+					_ = conn.Close(websocket.StatusNormalClosure, "actor.stopped")
+					return
+				case "client_resume":
+					if connNum == 2 {
+						// Reconnected actor replays the completed assistant message persisted before shutdown.
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"seq": 6,
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-asst-71",
+									"content":   []map[string]any{{"type": "text", "text": "Hello world!"}},
+									"state":     map[string]any{"type": "complete", "stopReason": "end_turn"},
+								},
+							},
+						}))
+					}
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	pool := NewThreadPool()
+	defer pool.Close()
+	out, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:       srv.URL,
+		TokenProvider: tp,
+		ThreadPool:    pool,
+	})
+	require.NoError(t, err)
+
+	req, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:    "openai/gpt-6-luna",
+		Stream:   lo.ToPtr(true),
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hello")}}},
+	})
+	require.NoError(t, err)
+
+	rawStream, err := out.CustomizeExecutor(httpclient.NewHttpClient()).DoStream(context.Background(), req)
+	require.NoError(t, err)
+	llmStream, err := out.TransformStream(context.Background(), req, rawStream)
+	require.NoError(t, err)
+	defer func() { _ = llmStream.Close() }()
+
+	var chunks []string
+	for llmStream.Next() {
+		c := llmStream.Current()
+		if len(c.Choices) > 0 && c.Choices[0].Delta != nil && c.Choices[0].Delta.Content.Content != nil {
+			chunks = append(chunks, *c.Choices[0].Delta.Content.Content)
+		}
+	}
+	require.NoError(t, llmStream.Err())
+	require.Equal(t, []string{"Hello ", "world!"}, chunks, "reconnected replay must emit only unsent suffix with no duplication")
+	require.Equal(t, int32(1), createCalls.Load())
+	require.Equal(t, int32(1), attachCalls.Load())
+	require.Equal(t, int32(0), deleteCalls.Load(), "recovered thread must not be deleted")
+
+	mu.Lock()
+	require.Equal(t, []int{0, 3}, resumeVersions, "mid-turn reconnect must resume from last observed seq, not higher server ThreadVersion")
+	mu.Unlock()
+}
+
+func TestAmpOutbound_ActorStoppingWith503RedeployRecoversToolTurnAndIdempotentDispatch(t *testing.T) {
+	origBase := wsReconnectBaseDelayNs.Swap(int64(5 * time.Millisecond))
+	origMax := wsReconnectMaxDelayNs.Swap(int64(15 * time.Millisecond))
+	origAttempts := wsReconnectMaxAttempts.Swap(5)
+	defer func() {
+		wsReconnectBaseDelayNs.Store(origBase)
+		wsReconnectMaxDelayNs.Store(origMax)
+		wsReconnectMaxAttempts.Store(origAttempts)
+	}()
+
+	const threadID = "T-01a2ad00-0000-7000-8000-000000000072"
+	var (
+		attachCalls atomic.Int32
+		wsConns     atomic.Int32
+		acks        atomic.Int32
+		mu          sync.Mutex
+		sentMsgIDs  []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if tid, _ := body["threadId"].(string); tid != "" {
+				n := attachCalls.Add(1)
+				if n == 2 {
+					// Simulate Rivet redeploy returning transient 503 during mid-turn reconnect.
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":"Actor stopping: Cannot accept new connections while actor is stopping"}`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
+					ThreadID:      threadID,
+					WSToken:       "ws_reconnected",
+					ThreadVersion: 10,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
+				ThreadID:      threadID,
+				WSToken:       "ws_init",
+				ThreadVersion: 0,
+			})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			connNum := wsConns.Add(1)
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string          `json:"id"`
+					Method string          `json:"method"`
+					Params json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+
+				if rpc.Method == "client_append_user_msg" {
+					var p struct {
+						MessageID string `json:"messageId"`
+					}
+					_ = json.Unmarshal(rpc.Params, &p)
+					mu.Lock()
+					sentMsgIDs = append(sentMsgIDs, p.MessageID)
+					mu.Unlock()
+					if connNum == 1 {
+						// Conn #1 rejects append with ACTOR_STOPPING RPC error -> client must reconnect & replay same messageId.
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      rpc.ID,
+							"error": map[string]any{
+								"code":    -32000,
+								"message": actorStoppingRPCMessage,
+								"data":    map[string]any{"code": "ACTOR_STOPPING"},
+							},
+						}))
+						_ = conn.Close(websocket.StatusNormalClosure, "actor.stopped")
+						return
+					}
+				}
+
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+
+				switch rpc.Method {
+				case "executor_tool_lease_ack":
+					acks.Add(1)
+				case "client_append_user_msg":
+					// Conn #2 starts streaming partial tool_use, then receives ACTOR_STOPPING notice + actor.stopped#ray42.
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "delta",
+						"params": map[string]any{
+							"messageId":  "M-tool-old",
+							"role":       "assistant",
+							"blockIndex": 0,
+							"blocks": []map[string]any{{
+								"type":                  "tool_use",
+								"id":                    "TU-redeploy",
+								"name":                  "read",
+								"inputPartialJSONDelta": map[string]any{"json": `{"path":"a.`},
+							}},
+							"state": "generating",
+						},
+					}))
+					_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "error",
+						"params": map[string]any{
+							"code":    "ACTOR_STOPPING",
+							"message": "Actor is stopping",
+						},
+					}))
+					_ = conn.Close(websocket.StatusNormalClosure, "actor.stopped#ray42")
+					return
+				case "client_resume":
+					if connNum == 3 {
+						// Conn #3 (after transient 503 backoff) completes the tool turn cleanly with a fresh messageId.
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "message_added",
+							"params": map[string]any{
+								"seq": 5,
+								"message": map[string]any{
+									"role":      "assistant",
+									"messageId": "M-tool-restarted",
+									"content": []map[string]any{{
+										"type":  "tool_use",
+										"id":    "TU-redeploy",
+										"name":  "read",
+										"input": map[string]any{"path": "a.go"},
+									}},
+									"state": map[string]any{"type": "complete", "stopReason": "tool_use"},
+								},
+							},
+						}))
+						_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+							"jsonrpc": "2.0", "method": "tool_lease",
+							"params": map[string]any{
+								"toolCallId": "TU-redeploy",
+								"toolName":   "read",
+								"args":       map[string]any{"path": "a.go"},
+							},
+						}))
+					}
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	pool := NewThreadPool()
+	defer pool.Close()
+	out, err := NewOutboundTransformerWithConfig(&Config{
+		BaseURL:       srv.URL,
+		TokenProvider: tp,
+		ThreadPool:    pool,
+	})
+	require.NoError(t, err)
+
+	req, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:    "openai/gpt-6-luna",
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("read a.go")}}},
+		Tools:    []llm.Tool{{Type: "function", Function: llm.Function{Name: "read", Parameters: json.RawMessage(`{"type":"object"}`)}}},
+	})
+	require.NoError(t, err)
+
+	resp, err := out.CustomizeExecutor(httpclient.NewHttpClient()).Do(context.Background(), req)
+	require.NoError(t, err)
+	parsed, err := out.TransformResponse(context.Background(), resp)
+	require.NoError(t, err)
+	require.Len(t, parsed.Choices[0].Message.ToolCalls, 1)
+	require.Equal(t, "TU-redeploy", parsed.Choices[0].Message.ToolCalls[0].ID)
+	require.Equal(t, `{"path":"a.go"}`, parsed.Choices[0].Message.ToolCalls[0].Function.Arguments)
+	require.Equal(t, int32(1), acks.Load())
+	require.Equal(t, int32(3), attachCalls.Load(), "1 dispatch reattach + 1 failed 503 attach + 1 recovered attach")
+	require.Equal(t, int32(3), wsConns.Load())
+
+	mu.Lock()
+	require.Len(t, sentMsgIDs, 2)
+	require.Equal(t, sentMsgIDs[0], sentMsgIDs[1], "replayed client_append_user_msg must reuse identical messageId")
+	mu.Unlock()
+}
+
+func TestAmpOutbound_MidTurnActorStoppedExhaustionReturnsErrorWithoutPanic(t *testing.T) {
+	origBase := wsReconnectBaseDelayNs.Swap(int64(5 * time.Millisecond))
+	origMax := wsReconnectMaxDelayNs.Swap(int64(10 * time.Millisecond))
+	origAttempts := wsReconnectMaxAttempts.Swap(2)
+	defer func() {
+		wsReconnectBaseDelayNs.Store(origBase)
+		wsReconnectMaxDelayNs.Store(origMax)
+		wsReconnectMaxAttempts.Store(origAttempts)
+	}()
+
+	const threadID = "T-01a2ad00-0000-7000-8000-000000000073"
+	var attachCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/thread-actors":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if tid, _ := body["threadId"].(string); tid != "" {
+				attachCalls.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"Actor is stopping"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ThreadActorCredentials{
+				ThreadID:      threadID,
+				WSToken:       "ws_init",
+				ThreadVersion: 0,
+			})
+		case r.URL.Path == "/api/internal" && r.URL.RawQuery == "deleteThread":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
+		case strings.HasPrefix(r.URL.Path, "/actors/gateway/threadActor/websocket"):
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"rivet"}})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			ctx := r.Context()
+			for {
+				_, data, err := conn.Read(ctx)
+				if err != nil {
+					return
+				}
+				var rpc struct {
+					ID     string `json:"id"`
+					Method string `json:"method"`
+				}
+				if json.Unmarshal(data, &rpc) != nil {
+					continue
+				}
+				_ = conn.Write(ctx, websocket.MessageText, mustJSON(map[string]any{
+					"jsonrpc": "2.0", "id": rpc.ID, "result": map[string]any{"ok": true},
+				}))
+				if rpc.Method == "client_append_user_msg" {
+					_ = conn.Close(websocket.StatusNormalClosure, "actor.stopped")
+					return
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tp, err := NewTokenProvider(TokenProviderParams{
+		BaseURL:     srv.URL,
+		Credentials: &oauth.OAuthCredentials{AccessToken: "sgamp_test"},
+		StaticKey:   true,
+	})
+	require.NoError(t, err)
+	out, err := NewOutboundTransformerWithConfig(&Config{BaseURL: srv.URL, TokenProvider: tp})
+	require.NoError(t, err)
+	req, err := out.TransformRequest(context.Background(), &llm.Request{
+		Model:    "openai/gpt-6-luna",
+		Messages: []llm.Message{{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("hi")}}},
+	})
+	require.NoError(t, err)
+
+	_, err = out.CustomizeExecutor(httpclient.NewHttpClient()).Do(context.Background(), req)
+	require.Error(t, err)
+	var respErr *llm.ResponseError
+	require.True(t, errors.As(err, &respErr))
+	require.Contains(t, respErr.Detail.Message, "actor.stopped")
+	require.Contains(t, respErr.Detail.Message, "reconnect failed")
+	require.Equal(t, int32(2), attachCalls.Load())
 }
 
 func mustJSON(v any) []byte {
